@@ -220,9 +220,11 @@ class Installer:
         for name, content in zip(SHARED, parts):
             add(self.active / f"shared/{name}-guidelines.md", content)
         shared = b"\n\n".join(parts)
+        codex_base = (self.source / "codex/AGENTS.md").read_bytes()
+        rtk = (self.source / "shared/rtk-guidelines.md").read_bytes()
         notes = b"\n\n" + (self.source / "codex/rtk-guidelines.md").read_bytes() if full else b""
-        bundle = shared + notes
-        add(self.active / "codex/AGENTS.md", bundle)
+        bundle = codex_base + b"\n\n" + rtk + notes
+        add(self.active / "codex/AGENTS.md", codex_base)
         # Embedded Claude adapter avoids relative-import behavior through a global symlink.
         claude_notes = b"\n\n" + (self.source / "claude/host-guidelines.md").read_bytes() if full else b""
         add(self.active / "claude/CLAUDE.md", shared + claude_notes)

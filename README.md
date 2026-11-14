@@ -61,7 +61,7 @@ confirmation, version handling, runtime limitations, audit, and rollback.
 
 ```text
 shared/                 Portable source of behavioral instructions
-codex/                  Generated Codex bundle and host-specific rules
+codex/                  Standalone Codex instructions and host-specific rules
 claude/                 Generated Claude imports and host-specific rules
 generic/                Generated bundle for hosts without imports
 scripts/                Generation and evaluation commands
@@ -73,15 +73,16 @@ docs/                   Architecture and decision records
 
 ## Generate adapters
 
-Edit files in `shared/`, `codex/rtk-guidelines.md`, or
-`claude/host-guidelines.md`, then run:
+After editing the shared guides or changing the Claude imports in the script, run:
 
 ```sh
 sh scripts/sync-instructions.sh
 ```
 
-Commit the generated adapters with their sources. CI will later verify that they
-remain synchronized.
+The script refreshes the Claude imports and the generic bundle. Edit
+`codex/AGENTS.md` separately; synchronization leaves it untouched.
+The installer uses it as the Codex base and adds RTK guidance only to the
+installed copy.
 
 ## Preview the evaluation suite
 

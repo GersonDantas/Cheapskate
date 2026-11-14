@@ -9,25 +9,8 @@ rtk="$root/shared/rtk-guidelines.md"
 codegraph="$root/shared/codegraph-guidelines.md"
 graphify="$root/shared/graphify-guidelines.md"
 caveman="$root/shared/caveman-guidelines.md"
-codex_rtk="$root/codex/rtk-guidelines.md"
 
-{
-  printf '%s\n\n' '<!-- Generated file. Do not edit directly. Source: shared/*.md and codex/rtk-guidelines.md. -->'
-  cat "$conversation"
-  printf '\n\n'
-  cat "$code"
-  printf '\n\n'
-  cat "$rtk"
-  printf '\n\n'
-  cat "$codegraph"
-  printf '\n\n'
-  cat "$graphify"
-  printf '\n\n'
-  cat "$caveman"
-  printf '\n\n'
-  cat "$codex_rtk"
-} > "$root/codex/AGENTS.md"
-
+# codex/AGENTS.md is maintained separately from the shared guides.
 {
   printf '%s\n\n' '<!-- Generated file. Do not edit directly. Source: shared/*.md and claude/host-guidelines.md. -->'
   printf '%s\n\n' '@../shared/conversation-guidelines.md'
@@ -55,4 +38,4 @@ mkdir -p "$root/generic"
   cat "$caveman"
 } > "$root/generic/INSTRUCTIONS.md"
 
-printf 'Synchronized Codex, Claude, and generic instruction bundles.\n'
+printf 'Synchronized Claude and generic instruction bundles.\n'
