@@ -1,13 +1,14 @@
 {
   "schema": 1,
-  "platform": "Darwin",
+  "platforms": ["Darwin", "Windows"],
   "verified_on": "2026-10-11",
   "tested_clients": {"codex": "0.161.0", "claude": "2.1.221"},
   "rtk": {
     "version": "0.46.0",
     "artifacts": {
       "arm64": {"url": "https://github.com/rtk-ai/rtk/releases/download/v0.46.0/rtk-aarch64-apple-darwin.tar.gz", "sha256": "484e5dd2b4bfdbbb910727a0ba1e2d63b2e23efa922cfcc7300fd131bca3e10a"},
-      "x86_64": {"url": "https://github.com/rtk-ai/rtk/releases/download/v0.46.0/rtk-x86_64-apple-darwin.tar.gz", "sha256": "67eb651fa9cfc4a4ea65876242eb71b8837abdac40521d0dd363214ec1a068dd"}
+      "x86_64": {"url": "https://github.com/rtk-ai/rtk/releases/download/v0.46.0/rtk-x86_64-apple-darwin.tar.gz", "sha256": "67eb651fa9cfc4a4ea65876242eb71b8837abdac40521d0dd363214ec1a068dd"},
+      "windows-x86_64": {"url": "https://github.com/rtk-ai/rtk/releases/download/v0.46.0/rtk-x86_64-pc-windows-msvc.zip", "sha256": "9bc5acd54d35a916e4a561435963e0acf2f1a0115cf43dcfe2b719f361c8a970"}
     }
   },
   "codegraph": {
@@ -27,6 +28,11 @@
       "url": "https://raw.githubusercontent.com/Graphify-Labs/graphify/eaaec1abd99d3a7fb30301ccb49f4cc72ae34011/graphify/skill.md",
       "sha256": "3e4d30df5a936965acaa25117230a6f3ff44353c137e63030e85e3bc3a391fb7",
       "reference_base": "https://raw.githubusercontent.com/Graphify-Labs/graphify/eaaec1abd99d3a7fb30301ccb49f4cc72ae34011/graphify/skills/claude/references/",
+      "windows": {
+        "url": "https://raw.githubusercontent.com/Graphify-Labs/graphify/eaaec1abd99d3a7fb30301ccb49f4cc72ae34011/graphify/skill-windows.md",
+        "sha256": "2d8ea4d7d06f2a1825536913a445fdc686344b60bedf68bc02d06b19b8d07e63",
+        "reference_base": "https://raw.githubusercontent.com/Graphify-Labs/graphify/eaaec1abd99d3a7fb30301ccb49f4cc72ae34011/graphify/skills/windows/references/"
+      },
       "references": {
         "add-watch.md": "b3f67570240582689c2834b4831917550c2d1aaf042148868c39dcbf387ce3fd",
         "exports.md": "ee47fae477f106d8aed38798c58493b5a7f060a0d9d2581ce6132302827bc14b",

@@ -57,10 +57,16 @@ installation or `--instructions-only`, use `scripts/cheapskate.py` with Python
 See [installation and recovery](docs/installation.md) for prerequisites,
 confirmation, version handling, runtime limitations, audit, and rollback.
 
-## Windows installation (instructions profile)
+## Windows installation
 
-On Windows 11 x64 with Python 3.11 or later, preview and install the
-instructions profile from PowerShell:
+On Windows 11 x64, preview setup from PowerShell, then apply it:
+
+```powershell
+.\scripts\bootstrap.ps1 -DryRun
+.\scripts\bootstrap.ps1
+```
+
+For an instructions-only installation with Python 3.11 or later:
 
 ```powershell
 py -3.11 scripts/cheapskate.py install --instructions-only --dry-run
@@ -69,8 +75,9 @@ py -3.11 scripts/cheapskate.py check
 ```
 
 Use a local NTFS user directory. The installer preserves existing instructions
-and supports the same update, audit, rollback and uninstall lifecycle. The
-complete integrations and optional team plugin are currently macOS-only.
+and supports update, audit, rollback and uninstall. The full profile provisions
+Windows artifacts and registers the host integrations. Use `--with-team` for
+the optional team plugin.
 See [Windows installation and recovery](docs/windows.md).
 
 ## Repository layout

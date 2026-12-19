@@ -101,11 +101,10 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(M.Conflict):
             self.installer.desired()
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_invalid_json_toml_fail_before_apply(self):
         self.installer.codex.mkdir(parents=True)
         self.installer.codex.joinpath("config.toml").write_text("[broken")
-        tools = {name: "/bin/true" for name in ("rtk", "codegraph", "graphify")}
+        tools = {name: sys.executable for name in ("rtk", "codegraph", "graphify")}
         with self.assertRaises(ValueError):
             self.installer.desired(True, tools)
         self.assertFalse(self.installer.registry_path.exists())
@@ -256,12 +255,6 @@ class InstallerTests(unittest.TestCase):
                 M.snapshot(path)
             read.assert_not_called()
 
-    @unittest.skipUnless(M.WINDOWS, "Windows CLI restrictions")
-    def test_windows_complete_profile_refused_without_mutation(self):
-        self.assertNotEqual(self.cli("install", "--yes").returncode, 0)
-        self.assertNotEqual(self.cli("install", "--instructions-only", "--with-team", "--yes").returncode, 0)
-        self.assertFalse(self.home.exists())
-
     def test_custom_host_directories(self):
         os.environ["CODEX_HOME"] = str(self.home / "custom codex")
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / "custom claude")
@@ -270,7 +263,6 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((installer.codex / "AGENTS.md").exists())
         self.assertFalse((self.home / ".codex").exists())
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_full_merge_and_idempotence(self):
         installer = self.installer
         installer.claude.mkdir(parents=True)
@@ -279,7 +271,7 @@ class InstallerTests(unittest.TestCase):
         config = installer.codex / "config.toml"
         config.parent.mkdir(parents=True)
         config.write_text('model = "user-choice"\n')
-        tools = {name: "/bin/true" for name in ("rtk", "codegraph", "graphify")}
+        tools = {name: sys.executable for name in ("rtk", "codegraph", "graphify")}
         skills = {name: b"synthetic skill" for name in installer.manifest["skills"]}
         skills.update({f"{name}/{relative}": b"synthetic reference"
                        for name, relative, spec in M.skill_resources(installer.manifest)
@@ -293,9 +285,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(config.read_text(), 'model = "user-choice"\n')
         self.assertTrue(json.loads(settings.read_text())["userKey"])
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_check_preserves_external_skill_without_pinned_references(self):
-        tools = {name: "/bin/true" for name in ("rtk", "codegraph", "graphify")}
+        tools = {name: sys.executable for name in ("rtk", "codegraph", "graphify")}
         for host in (self.installer.codex, self.installer.claude):
             skill = host / "skills/graphify/SKILL.md"
             skill.parent.mkdir(parents=True)
@@ -325,12 +316,11 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(M.Conflict):
                 M.download({"url": "https://example.org/data", "sha256": "0" * 64})
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_unknown_hook_refused_and_native_migrated(self):
         installer = self.installer
         settings = installer.claude / "settings.json"
         settings.parent.mkdir(parents=True)
-        tools = {name: "/bin/true" for name in ("rtk", "codegraph", "graphify")}
+        tools = {name: sys.executable for name in ("rtk", "codegraph", "graphify")}
         for matcher, command in (("Write", "rtk hook claude"), ("Bash", "echo rtk")):
             settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": matcher,
                                    "hooks": [{"type": "command", "command": command}]}]}}))
@@ -341,7 +331,11 @@ class InstallerTests(unittest.TestCase):
         desired = installer.desired(True, tools)
         after = json.loads(M.base64.b64decode(desired[str(settings)]["data"]))
         self.assertEqual(len(after["hooks"]["PreToolUse"]), 1)
-        self.assertIn("ai-instructions/hooks/rtk.py", str(after))
+        if M.WINDOWS:
+            command = after["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            self.assertTrue(M.own_windows_hook(command, installer.active / "hooks/rtk.py", "claude"))
+        else:
+            self.assertIn("ai-instructions/hooks/rtk.py", str(after))
 
     def test_skill_pin_change_and_rollback(self):
         installer = self.installer
@@ -359,18 +353,17 @@ class InstallerTests(unittest.TestCase):
         installer.recover(M.read_json(installer.transaction_path, {}))
         self.assertEqual(path.read_bytes(), original)
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_local_binary_is_not_wrapped_recursively(self):
         installer = self.installer
-        local = self.home / ".local/bin/graphify"
+        local = self.home / (".local/bin/graphify.cmd" if M.WINDOWS else ".local/bin/graphify")
         local.parent.mkdir(parents=True)
         local.write_text("existing binary")
-        tools = {"rtk": "/bin/true", "codegraph": "/bin/true", "graphify": str(local)}
+        tools = {"rtk": sys.executable, "codegraph": sys.executable, "graphify": str(local)}
         self.assertNotIn(str(local), installer.desired(True, tools))
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_existing_team_skips_all_install_commands(self):
         installer = self.installer
+        installer.prepare_state()
         result = subprocess.CompletedProcess([], 0, json.dumps({"installed": [{
             "pluginId": "personal-agent-team-codex@agent-team-configurator", "version": "0.5.0"}]}), "")
         with patch.object(M.subprocess, "run", return_value=result) as run:
@@ -380,9 +373,9 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("list", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], str(installer.codex))
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_incomplete_team_snapshot_refused(self):
         installer = self.installer
+        installer.prepare_state()
         directory = installer.state / "team" / installer.manifest["team"]["revision"]
         directory.mkdir(parents=True)
         result = subprocess.CompletedProcess([], 0, '{"installed":[]}', "")
@@ -391,9 +384,9 @@ class InstallerTests(unittest.TestCase):
                 installer.install_team()
             self.assertEqual(run.call_count, 1)
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_plugin_failure_records_remaining_effects(self):
         installer = self.installer
+        installer.prepare_state()
         directory = installer.state / "team" / installer.manifest["team"]["revision"]
         plugin = directory / "plugins/personal-agent-team-codex/.codex-plugin/plugin.json"
         plugin.parent.mkdir(parents=True)
@@ -418,7 +411,6 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("marketplace", effects["completed"][0])
         self.assertIsNotNone(effects["pending"])
 
-    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_managed_config_blocks_external_plugin_mutation(self):
         installer = self.installer
         path = installer.codex / "config.toml"
