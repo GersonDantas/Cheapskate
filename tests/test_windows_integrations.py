@@ -72,7 +72,7 @@ class WindowsIntegrationTests(unittest.TestCase):
             self.assertTrue(installer.own_windows_hook(command, self.instance.active / "hooks/rtk.py", host))
             self.assertEqual(handlers[0]["matcher"], "^(Bash|PowerShell)$" if host == "claude" else "^Bash$")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(base64.b64decode(desired[str(path)]["data"]))
+            installer.restore(path, desired[str(path)])
         repeated = self.instance.desired(True, tools, skills)
         for path in (self.instance.claude / "settings.json", self.instance.codex / "hooks.json"):
             self.assertEqual(desired[str(path)], repeated[str(path)])
