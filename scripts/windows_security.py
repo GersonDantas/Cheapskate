@@ -23,8 +23,13 @@ if WINDOWS:
     get_security = security.GetFileSecurityW
     get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID,
                              wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    set_security = security.SetFileSecurityW
-    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
+    get_dacl = security.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.BOOL),
+                         ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL)]
+    set_named_security = security.SetNamedSecurityInfoW
+    set_named_security.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID]
+    set_named_security.restype = wintypes.DWORD
     kernel.LocalFree.argtypes = [wintypes.LPVOID]
     kernel.LocalFree.restype = wintypes.LPVOID
 
@@ -37,6 +42,10 @@ def windows_security_descriptor(path, info):
     descriptor = ctypes.create_string_buffer(size.value)
     if not get_security(str(path), info, descriptor, size, ctypes.byref(size)):
         raise ctypes.WinError(ctypes.get_last_error())
+    return descriptor_string(descriptor, info)
+
+
+def descriptor_string(descriptor, info):
     result = wintypes.LPWSTR()
     if not convert_to_string(descriptor, 1, info, ctypes.byref(result), None):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -46,8 +55,28 @@ def windows_security_descriptor(path, info):
         kernel.LocalFree(ctypes.cast(result, wintypes.LPVOID))
 
 
+def normalize_dacl(acl):
+    # AI records that Windows has performed automatic inheritance. It does not
+    # alter permissions. Keep protection, inheritance requests and every ACE
+    # (including ACE order and inherited flags) otherwise unchanged.
+    flags, separator, entries = acl.partition("(")
+    if not flags.startswith("D:"):
+        raise OSError("Descritor DACL inválido")
+    return flags.replace("AI", "") + separator + entries
+
+
+def canonical_dacl(acl):
+    descriptor = wintypes.LPVOID()
+    if not convert_from_string(acl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return normalize_dacl(descriptor_string(descriptor, 4))
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def windows_acl(path):
-    return windows_security_descriptor(path, 4)
+    return normalize_dacl(windows_security_descriptor(path, 4))
 
 
 def windows_owner(path):
@@ -55,16 +84,25 @@ def windows_owner(path):
 
 
 def set_windows_acl(path, acl):
+    acl = canonical_dacl(acl)
     if windows_acl(path) == acl:
         return
     descriptor = wintypes.LPVOID()
     if not convert_from_string(acl, 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        # Keep the ACL protection flag, including existing inherited ACLs.
-        protection = 0x80000000 if acl.startswith("D:P") else 0x20000000
-        if not set_security(str(path), 4 | protection, descriptor):
+        present = wintypes.BOOL()
+        dacl = wintypes.LPVOID()
+        defaulted = wintypes.BOOL()
+        if not get_dacl(descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
             raise ctypes.WinError(ctypes.get_last_error())
+        if not present or not dacl:
+            raise OSError("DACL ausente ou nula não suportada")
+        # SetNamedSecurityInfoW explicitly supports protection and inheritance.
+        protection = 0x80000000 if acl.startswith("D:P") else 0x20000000
+        error = set_named_security(str(path), 1, 4 | protection, None, None, dacl, None)
+        if error:
+            raise ctypes.WinError(error)
     finally:
         kernel.LocalFree(descriptor)
     if windows_acl(path) != acl:
@@ -85,7 +123,7 @@ def windows_user_sid():
 
 def private_windows_acl(directory=False):
     inherit = "OICI" if directory else ""
-    return f"D:P(A;{inherit};FA;;;{windows_user_sid()})(A;{inherit};FA;;;SY)"
+    return canonical_dacl(f"D:P(A;{inherit};FA;;;{windows_user_sid()})(A;{inherit};FA;;;SY)")
 
 
 def trusted_windows_owner(path):

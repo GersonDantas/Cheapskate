@@ -156,6 +156,28 @@ class InstallerTests(unittest.TestCase):
             self.assertFalse((self.installer.codex / "AGENTS.md").exists())
         self.assertEqual(self.cli("install", "--instructions-only", "--yes").returncode, 0)
 
+    @unittest.skipUnless(M.WINDOWS, "Native Windows ACL roundtrip")
+    def test_windows_private_acl_roundtrip(self):
+        import windows_security as security
+        directory = self.home / "private"
+        directory.mkdir(parents=True)
+        for path, is_directory in ((directory, True), (directory / "file.txt", False)):
+            with self.subTest(path=path.name):
+                if not is_directory:
+                    path.touch()
+                expected = security.private_windows_acl(is_directory)
+                try:
+                    security.set_windows_acl(path, expected)
+                except OSError:
+                    self.fail(f"Expected DACL {expected}; actual {security.windows_security_descriptor(path, 4)}")
+                self.assertEqual(security.windows_acl(path), expected)
+                self.assertTrue(security.is_private_windows_path(path, is_directory))
+                # A different trustee, protection flag, or access mask remains distinct.
+                self.assertNotEqual(security.normalize_dacl(expected.replace("D:P", "D:", 1)), expected)
+                self.assertNotEqual(security.normalize_dacl(expected.replace(";;;SY", ";;;WD")), expected)
+                self.assertNotEqual(security.normalize_dacl(expected.replace(";FA;", ";FR;")), expected)
+                self.assertEqual(security.normalize_dacl(expected.replace("D:P", "D:PAI", 1)), expected)
+
     @unittest.skipUnless(M.WINDOWS, "Native Windows ACL and junction tests")
     def test_windows_restrictive_acl_and_read_only(self):
         path = self.installer.codex / "AGENTS.md"
