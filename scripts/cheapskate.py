@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""macOS configuration installer. Python 3.11+, no third-party libraries."""
+"""Configuration installer. Python 3.11+, no third-party libraries."""
 
 from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
 import hashlib
 import io
 import json
@@ -23,6 +22,11 @@ import tempfile
 import tomllib
 import urllib.request
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ("conversation", "code", "rtk", "codegraph", "graphify", "caveman")
@@ -36,34 +40,77 @@ def json_bytes(value):
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode()
 
 
-def file_state(content, mode=0o600):
-    return {"type": "file", "data": base64.b64encode(content).decode(), "mode": mode}
+WINDOWS = os.name == "nt"
+
+if WINDOWS:
+    from windows_security import (is_private_windows_path, private_windows_acl,
+                                  set_windows_acl, windows_acl, windows_owner)
+
+
+def reparse_point(path):
+    if path.is_symlink():
+        return True
+    if WINDOWS:
+        try:
+            return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except FileNotFoundError:
+            return False
+    return False
+
+
+def file_state(content, mode=0o600, acl=None):
+    state = {"type": "file", "data": base64.b64encode(content).decode(), "mode": mode}
+    if WINDOWS:
+        state["mode"] = 0o666 if mode & stat.S_IWRITE else 0o444
+        state["acl"] = private_windows_acl() if acl is None else acl
+    return state
+
+
+def windows_path_guard(path):
+    if WINDOWS:
+        if reparse_point(path):
+            raise Conflict(f"Destino é um ponto de redirecionamento: {path}")
+        try:
+            attrs = path.lstat().st_file_attributes
+        except FileNotFoundError:
+            return
+        if attrs & stat.FILE_ATTRIBUTE_ENCRYPTED:
+            raise Conflict(f"Destino usa criptografia EFS: {path}")
 
 
 def snapshot(path):
+    parent_guard(path)
+    windows_path_guard(path)
     if path.is_symlink():
         return {"type": "link", "target": os.readlink(path)}
     if not path.exists():
         return {"type": "absent"}
     if not path.is_file():
         raise Conflict(f"Destino não é arquivo: {path}")
-    return file_state(path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    return file_state(path.read_bytes(), stat.S_IMODE(path.stat().st_mode),
+                      windows_acl(path) if WINDOWS else None)
 
 
 def parent_guard(path):
     for parent in path.parents:
-        if parent.is_symlink():
+        if reparse_point(parent):
             raise Conflict(f"Diretório pai é um symlink: {parent}")
+        windows_path_guard(parent)
         if parent.exists() and not parent.is_dir():
             raise Conflict(f"Diretório pai inválido: {parent}")
 
 
-def atomic_write(path, content, mode=0o600):
+def atomic_write(path, content, mode=0o600, acl=None):
     parent_guard(path)
+    windows_path_guard(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".cheapskate-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as stream:
+            if WINDOWS:
+                if path.exists() and windows_owner(path) != windows_owner(Path(name)):
+                    raise Conflict(f"Proprietário Windows não pode ser preservado: {path}")
+                set_windows_acl(Path(name), acl if acl is not None else private_windows_acl())
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -71,14 +118,18 @@ def atomic_write(path, content, mode=0o600):
         os.replace(name, path)
     finally:
         if os.path.exists(name):
+            if WINDOWS:
+                os.chmod(name, stat.S_IWRITE)
             os.unlink(name)
 
 
 def restore(path, state):
     parent_guard(path)
     if state["type"] == "file":
-        atomic_write(path, base64.b64decode(state["data"]), state["mode"])
+        atomic_write(path, base64.b64decode(state["data"]), state["mode"], state.get("acl"))
     elif state["type"] == "link":
+        if WINDOWS:
+            raise Conflict(f"Link Windows não suportado: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, name = tempfile.mkstemp(prefix=".cheapskate-link-", dir=path.parent)
         os.close(descriptor)
@@ -90,13 +141,17 @@ def restore(path, state):
             if os.path.islink(name):
                 os.unlink(name)
     elif path.exists() or path.is_symlink():
+        if WINDOWS and reparse_point(path):
+            raise Conflict(f"Destino é um ponto de redirecionamento: {path}")
         path.unlink()
 
 
 def read_json(path, default):
-    if path.is_symlink():
+    parent_guard(path)
+    windows_path_guard(path)
+    if reparse_point(path):
         raise Conflict(f"Arquivo de configuração é symlink: {path}")
-    result = json.loads(path.read_text()) if path.exists() else default
+    result = json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
     if not isinstance(result, dict):
         raise Conflict(f"JSON precisa ser objeto: {path}")
     return result
@@ -143,11 +198,33 @@ def skill_resources(manifest):
             yield name, f"references/{filename}", {"url": spec["reference_base"] + filename, "sha256": digest}
 
 
+def normalized_home(path):
+    absolute = Path(path).absolute()
+    if WINDOWS:
+        # Check the original spelling before resolving, so a junction followed
+        # by .. cannot disappear from the redirection checks.
+        parent_guard(absolute)
+        windows_path_guard(absolute)
+        absolute = absolute.resolve()
+    return absolute
+
+
+def windows_launcher(command):
+    # cmd.exe reads script lines in the active console code page. Switch using
+    # ASCII lines first, then execute the UTF-8 command, preserving the result.
+    return ('@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
+            'for /f "tokens=2 delims=:" %%C in (\'chcp\') do set "old_cp=%%C"\r\n'
+            'chcp 65001 >nul\r\nif errorlevel 1 exit /b 1\r\n'
+            'set "PYTHONUTF8=1"\r\n' + command + ' %*\r\n'
+            'set "rc=%errorlevel%"\r\n'
+            'chcp %old_cp% >nul\r\nexit /b %rc%\r\n').encode("utf-8")
+
+
 class Installer:
     def __init__(self, home, source=ROOT):
-        self.home = Path(home).absolute()
+        self.home = normalized_home(home)
         self.source = Path(source)
-        if self.home == Path("/") or self.home == self.source.absolute():
+        if self.home == Path(self.home.anchor) or self.home == normalized_home(self.source):
             raise Conflict("Diretório pessoal alvo inválido")
         self.active = self.home / ".config/ai-instructions"
         self.state = self.home / ".local/state/cheapskate"
@@ -156,17 +233,41 @@ class Installer:
         self.registry_path = self.state / "installed.json"
         self.transaction_path = self.state / "transaction.json"
         parent_guard(self.registry_path)
-        self.manifest = json.loads((self.source / "dependencies.json").read_text())
+        self.manifest = json.loads((self.source / "dependencies.json").read_text(encoding="utf-8"))
+        self.verify_state_security()
         self.registry = read_json(self.registry_path, {"files": {}, "profile": "instructions"})
         self.validate_paths(self.registry["files"])
+
+    def verify_state_security(self):
+        if WINDOWS:
+            parent_guard(self.registry_path)
+            if self.state.exists() and not is_private_windows_path(self.state, directory=True):
+                raise Conflict(f"Diretório de estado Windows não está protegido: {self.state}")
+            for path in (self.registry_path, self.transaction_path, self.state / "lock"):
+                windows_path_guard(path)
+                if path.exists() and not is_private_windows_path(path):
+                    raise Conflict(f"Estado Windows não está protegido: {path}")
+
+    def prepare_state(self):
+        parent_guard(self.registry_path)
+        if WINDOWS:
+            if not self.state.exists():
+                self.state.parent.mkdir(parents=True, exist_ok=True)
+                self.state.mkdir()
+                set_windows_acl(self.state, private_windows_acl(directory=True))
+            self.verify_state_security()
+        else:
+            self.state.mkdir(parents=True, exist_ok=True)
 
     def validate_paths(self, names):
         allowed = {str(self.active / f"shared/{name}-guidelines.md") for name in SHARED}
         allowed.update(str(self.active / name) for name in (
             "codex/AGENTS.md", "claude/CLAUDE.md", "generic/INSTRUCTIONS.md",
-            "scripts/cheapskate.py", "hooks/rtk.py", "dependencies.json",
+            "scripts/cheapskate.py", "scripts/windows_security.py", "hooks/rtk.py", "dependencies.json",
             "codex/rtk-guidelines.md", "claude/host-guidelines.md"))
         allowed.update(str(self.home / f".local/bin/{name}") for name in ("cheapskate", "rtk", "codegraph", "graphify"))
+        if WINDOWS:
+            allowed.add(str(self.home / ".local/bin/cheapskate.cmd"))
         allowed.update(str(path) for path in (self.codex / "AGENTS.md", self.claude / "CLAUDE.md",
             self.codex / "hooks.json", self.claude / "settings.json", self.codex / "config.toml",
             self.claude / ".claude.json", self.home / ".claude.json"))
@@ -214,6 +315,13 @@ class Installer:
 
         def add(path, content, mode=0o600):
             parent_guard(path)
+            if WINDOWS:
+                current = snapshot(path)
+                if current["type"] == "file":
+                    if current["mode"] == 0o444:
+                        raise Conflict(f"Arquivo Windows somente leitura: {path}")
+                    files[str(path)] = file_state(content, current["mode"], current["acl"])
+                    return
             files[str(path)] = file_state(content, mode)
 
         parts = [(self.source / f"shared/{name}-guidelines.md").read_bytes() for name in SHARED]
@@ -248,12 +356,18 @@ class Installer:
                 original = b""
             add(path, original + b"<!-- Cheapskate managed instructions -->\n\n" + content)
 
-        for relative in ("scripts/cheapskate.py", "hooks/rtk.py", "dependencies.json"):
+        for relative in (("scripts/windows_security.py",) if WINDOWS else ()) + ("scripts/cheapskate.py", "hooks/rtk.py", "dependencies.json"):
             add(self.active / relative, (self.source / relative).read_bytes(), 0o700 if relative.endswith(".py") else 0o600)
         for filename in ("codex/rtk-guidelines.md", "claude/host-guidelines.md"):
             add(self.active / filename, (self.source / filename).read_bytes())
-        add(self.home / ".local/bin/cheapskate",
-            (f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(self.active / 'scripts/cheapskate.py'))} \"$@\"\n").encode(), 0o700)
+        if WINDOWS:
+            python = sys.executable.replace("%", "%%")
+            script = str(self.active / "scripts/cheapskate.py").replace("%", "%%")
+            add(self.home / ".local/bin/cheapskate.cmd",
+                windows_launcher(f'"{python}" "{script}"'), 0o700)
+        else:
+            add(self.home / ".local/bin/cheapskate",
+                (f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(self.active / 'scripts/cheapskate.py'))} \"$@\"\n").encode(), 0o700)
         if full:
             tools = {name: path or str(self.state / f"runtime/{name}/{self.manifest[name]['version']}/bin/{name}") for name, path in tools.items()}
             for name in ("rtk", "codegraph", "graphify"):
@@ -343,6 +457,7 @@ class Installer:
 
     def transaction(self, changes, next_registry):
         self.validate_paths(change["path"] for change in changes)
+        self.prepare_state()
         tx = {"status": "applying", "changes": changes, "previous": self.registry, "next": next_registry}
         atomic_write(self.transaction_path, json_bytes(tx))
         try:
@@ -367,7 +482,9 @@ class Installer:
             if current not in (change["before"], change["after"]):
                 raise Conflict(f"Rollback bloqueado por alteração posterior: {change['path']}")
         for change in reversed(tx["changes"]):
-            restore(Path(change["path"]), change["before"])
+            path = Path(change["path"])
+            if snapshot(path) != change["before"]:
+                restore(path, change["before"])
         atomic_write(self.registry_path, json_bytes(tx["previous"]))
         tx["status"] = "rolled_back"
         atomic_write(self.transaction_path, json_bytes(tx))
@@ -528,6 +645,17 @@ class Installer:
         print("Personal Agent Team instalado. Execute configurar-equipe e revise /hooks no Codex CLI.")
 
 
+def acquire_lock(lock):
+    try:
+        if WINDOWS:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Conflict("Outra operação está em execução") from None
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -538,7 +666,7 @@ def main():
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--with-team", action="store_true", help="Instala o plugin opcional sem configurar agentes")
     args = parser.parse_args()
-    if platform.system() != "Darwin":
+    if platform.system() not in ("Darwin", "Windows"):
         raise Conflict("Esta versão suporta macOS; outras plataformas não foram validadas.")
     installer = Installer(args.home)
     if args.with_team and args.command not in ("install", "update"):
@@ -551,6 +679,11 @@ def main():
         full = installer.registry["profile"] == "full"
     elif installer.registry["profile"] == "full" and args.instructions_only and args.command == "install":
         raise Conflict("Perfil completo já instalado; remova antes de trocar para somente instruções")
+
+    if WINDOWS:
+        if args.with_team or (args.command == "install" and full) or installer.registry["profile"] == "full":
+            raise Conflict("Windows suporta somente --instructions-only nesta versão.")
+        full = False
 
     if args.command in ("check", "audit"):
         installer.verify_owned()
@@ -633,15 +766,22 @@ def main():
     if not args.yes and input("Aplicar este plano? [s/N] ").lower() != "s":
         print("Operação cancelada.")
         return 0
-    installer.state.mkdir(parents=True, exist_ok=True)
+    installer.prepare_state()
     lock_path = installer.state / "lock"
-    if lock_path.is_symlink():
+    if reparse_point(lock_path):
         raise Conflict("Lock é symlink")
-    with lock_path.open("a") as lock:
+    if WINDOWS:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Conflict("Outra operação está em execução") from None
+            with lock_path.open("xb"):
+                set_windows_acl(lock_path, private_windows_acl())
+        except FileExistsError:
+            pass
+        installer.verify_state_security()
+    with lock_path.open("a+b") as lock:
+        acquire_lock(lock)
+        installer.verify_state_security()
+        if args.command == "rollback" and read_json(installer.transaction_path, {}) != tx:
+            raise Conflict("A transação mudou após a prévia. Execute novamente.")
         if read_json(installer.registry_path, {"files": {}, "profile": "instructions"}) != installer.registry:
             raise Conflict("A instalação mudou após a prévia. Execute novamente.")
         if args.command != "rollback":
