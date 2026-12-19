@@ -170,6 +170,8 @@ if os.name == "nt":
     kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int,
                                               ctypes.c_void_p, wintypes.DWORD)
     kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel.TerminateJobObject.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
 
     def create_job():
@@ -204,6 +206,8 @@ def process_tree(command, **kwargs):
                 gate.touch()
                 yield process
             finally:
+                if assigned and process is not None and process.poll() is None:
+                    kernel.TerminateJobObject(job, 1)
                 kernel.CloseHandle(job)
                 if process is not None:
                     if not assigned and process.poll() is None:
