@@ -21,6 +21,7 @@ import tarfile
 import tempfile
 import tomllib
 import urllib.request
+import zipfile
 
 if os.name == "nt":
     import msvcrt
@@ -168,7 +169,8 @@ def hook_entries(config):
         if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
             raise Conflict("Entrada PreToolUse inválida")
         for handler in entry["hooks"]:
-            if not isinstance(handler, dict) or not isinstance(handler.get("command", ""), str):
+            if (not isinstance(handler, dict) or not isinstance(handler.get("command", ""), str)
+                    or not isinstance(handler.get("commandWindows", ""), str)):
                 raise Conflict("Handler PreToolUse inválido")
     return entries
 
@@ -184,8 +186,64 @@ def download(spec):
     return data
 
 
+def codegraph_windows_command(path):
+    if path.suffix.lower() == ".exe":
+        return path
+    package = Path("@colbymchenry/codegraph-win32-x64/bin/codegraph.cmd")
+    candidates = (path, path.parent / "node_modules" / package, path.parent.parent / package)
+    for candidate in candidates:
+        if candidate.parent.name == "bin" and candidate.parent.parent.name == "codegraph-win32-x64":
+            root = candidate.parent.parent
+            if candidate.is_file() and (root / "node.exe").is_file() and (root / "lib/dist/bin/codegraph.js").is_file():
+                return candidate
+    raise Conflict(f"Launcher CodeGraph Windows não reconhecido: {path}")
+
+
+def tool_command(path):
+    path = Path(path)
+    if (platform.system() == "Windows" and path.name.lower() == "codegraph.cmd"
+            and path.parent.parent.name == "codegraph-win32-x64"):
+        root = path.parent.parent
+        return [str(root / "node.exe"), "--liftoff-only", "--disable-warning=ExperimentalWarning",
+                str(root / "lib/dist/bin/codegraph.js")]
+    return [str(path)]
+
+
+def external_command(name):
+    if platform.system() == "Windows":
+        return shutil.which(name) or name
+    return name
+
+
+def windows_hook_command(args):
+    quoted = ["'" + str(arg).replace("'", "''") + "'" for arg in args]
+    script = "$env:PYTHONUTF8='1'; & " + " ".join(quoted) + "; exit $LASTEXITCODE"
+    return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+def hook_command(args):
+    if platform.system() == "Windows":
+        return windows_hook_command(args)
+    return " ".join(shlex.quote(str(arg)) for arg in args)
+
+
+def own_windows_hook(command, script_path, host):
+    prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
+    if not command.startswith(prefix):
+        return False
+    try:
+        script = base64.b64decode(command[len(prefix):], validate=True).decode("utf-16-le")
+    except (ValueError, UnicodeError):
+        return False
+    pattern = r"\$env:PYTHONUTF8='1'; & (?:'(?:[^']|'')*' ){3}'(?:[^']|'')*'; exit \$LASTEXITCODE"
+    if not re.fullmatch(pattern, script):
+        return False
+    arguments = [match.replace("''", "'") for match in re.findall(r"'((?:[^']|'')*)'", script)]
+    return len(arguments) == 5 and arguments[2] == str(script_path) and arguments[4] == host
+
+
 def version(path):
-    result = subprocess.run([str(path), "--version"], capture_output=True,
+    result = subprocess.run([*tool_command(path), "--version"], capture_output=True,
                             text=True, timeout=15, check=False)
     match = re.search(r"\b\d+\.\d+\.\d+\b", result.stdout)
     return match.group() if result.returncode == 0 and match else "desconhecida"
@@ -193,6 +251,8 @@ def version(path):
 
 def skill_resources(manifest):
     for name, spec in manifest["skills"].items():
+        if platform.system() == "Windows" and "windows" in spec:
+            spec = {**spec, **spec["windows"]}
         yield name, "SKILL.md", spec
         for filename, digest in spec.get("references", {}).items():
             yield name, f"references/{filename}", {"url": spec["reference_base"] + filename, "sha256": digest}
@@ -265,9 +325,8 @@ class Installer:
             "codex/AGENTS.md", "claude/CLAUDE.md", "generic/INSTRUCTIONS.md",
             "scripts/cheapskate.py", "scripts/windows_security.py", "hooks/rtk.py", "dependencies.json",
             "codex/rtk-guidelines.md", "claude/host-guidelines.md"))
-        allowed.update(str(self.home / f".local/bin/{name}") for name in ("cheapskate", "rtk", "codegraph", "graphify"))
-        if WINDOWS:
-            allowed.add(str(self.home / ".local/bin/cheapskate.cmd"))
+        suffix = ".cmd" if WINDOWS else ""
+        allowed.update(str(self.home / f".local/bin/{name}{suffix}") for name in ("cheapskate", "rtk", "codegraph", "graphify"))
         allowed.update(str(path) for path in (self.codex / "AGENTS.md", self.claude / "CLAUDE.md",
             self.codex / "hooks.json", self.claude / "settings.json", self.codex / "config.toml",
             self.claude / ".claude.json", self.home / ".claude.json"))
@@ -290,14 +349,24 @@ class Installer:
         tx = read_json(self.transaction_path, {})
         return tx if tx.get("status") == "applying" else None
 
+    def runtime_tool(self, name):
+        prefix = self.state / "runtime" / name / self.manifest[name]["version"]
+        if platform.system() == "Windows":
+            if name == "codegraph":
+                return prefix / "node_modules/@colbymchenry/codegraph-win32-x64/bin/codegraph.cmd"
+            return prefix / "bin" / (name + ".exe")
+        return prefix / "bin" / name
+
     def tools(self):
         tools = {}
         for name in ("rtk", "codegraph", "graphify"):
-            managed = self.state / "runtime" / name / self.manifest[name]["version"] / "bin" / name
+            managed = self.runtime_tool(name)
             found = self.registry.get("tools", {}).get(name)
             found = found or (str(managed) if managed.is_file() else shutil.which(name))
             if found and not Path(found).is_file():
                 found = None
+            if platform.system() == "Windows" and name == "codegraph" and found:
+                found = str(codegraph_windows_command(Path(found)))
             tools[name] = found
             if found and version(found) != self.manifest[name]["version"]:
                 if Path(found).is_relative_to(self.state / "runtime" / name):
@@ -369,14 +438,20 @@ class Installer:
             add(self.home / ".local/bin/cheapskate",
                 (f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(self.active / 'scripts/cheapskate.py'))} \"$@\"\n").encode(), 0o700)
         if full:
-            tools = {name: path or str(self.state / f"runtime/{name}/{self.manifest[name]['version']}/bin/{name}") for name, path in tools.items()}
+            tools = {name: path or str(self.runtime_tool(name)) for name, path in tools.items()}
             for name in ("rtk", "codegraph", "graphify"):
                 if tools.get(name):
-                    launcher = self.home / f".local/bin/{name}"
+                    windows = platform.system() == "Windows"
+                    launcher = self.home / f".local/bin/{name}{'.cmd' if windows else ''}"
                     if Path(tools[name]).absolute() == launcher:
                         continue
-                    add(launcher,
-                        (f"#!/bin/sh\nexec {shlex.quote(tools[name])} \"$@\"\n").encode(), 0o700)
+                    if windows:
+                        args = tool_command(tools[name])
+                        command = " ".join('"' + str(arg).replace('%', '%%') + '"' for arg in args)
+                        content = windows_launcher(command)
+                    else:
+                        content = f"#!/bin/sh\nexec {shlex.quote(tools[name])} \"$@\"\n".encode()
+                    add(launcher, content, 0o700)
             for host in (self.codex, self.claude):
                 for name, relative, spec in skill_resources(self.manifest):
                     path = host / f"skills/{name}/{relative}"
@@ -400,21 +475,40 @@ class Installer:
                         add(path, f"Download verificado previsto: {spec['url']}\n".encode())
 
             for host, path in (("codex", self.codex / "hooks.json"), ("claude", self.claude / "settings.json")):
-                command = " ".join(shlex.quote(arg) for arg in
-                                   (sys.executable, str(self.active / "hooks/rtk.py"), tools["rtk"], host))
-                hook = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}
+                args = (sys.executable, str(self.active / "hooks/rtk.py"), tools["rtk"], host)
+                command = hook_command(args)
+                windows = platform.system() == "Windows"
+                matcher = "^(Bash|PowerShell)$" if windows and host == "claude" else "^Bash$"
+                handler = {"type": "command", "command": command, "timeout": 10}
+                if windows and host == "codex":
+                    handler["commandWindows"] = command
+                hook = {"matcher": matcher, "hooks": [handler]}
                 config = read_json(path, {})
                 existing = hook_entries(config)
                 # Migrate recognized RTK hooks; unknown handlers require manual reconciliation.
-                compressors = [item for item in existing if any("rtk" in h.get("command", "").lower()
-                                for h in item.get("hooks", []))]
+                previous_rtk = self.registry.get("tools", {}).get("rtk")
+                known_commands = {command}
+                if previous_rtk:
+                    known_commands.add(hook_command((*args[:2], previous_rtk, host)))
+                def matches_rtk(command):
+                    return ("rtk" in command.lower() or command in known_commands
+                            or (windows and own_windows_hook(command, self.active / "hooks/rtk.py", host)))
+
+                compressors = [item for item in existing if any(
+                    matches_rtk(h.get("command", "")) or (windows and matches_rtk(h.get("commandWindows", "")))
+                    for h in item.get("hooks", []))]
                 for item in compressors:
-                    if item.get("matcher", "") not in ("", "Bash", "^Bash$", ".*") or len(item["hooks"]) != 1:
+                    if item.get("matcher", "") not in ("", "Bash", "^Bash$", ".*", "^(Bash|PowerShell)$") or len(item["hooks"]) != 1:
                         raise Conflict(f"Hook RTK incompatível ou combinado: {path}")
-                    tokens = shlex.split(item["hooks"][0]["command"])
-                    own = len(tokens) == 4 and tokens[1] == str(self.active / "hooks/rtk.py")
+                    existing_handler = item["hooks"][0]
+                    tokens = shlex.split(existing_handler["command"]) if not windows else existing_handler["command"].split()
+                    own = (existing_handler["command"] in known_commands
+                           or (windows and own_windows_hook(existing_handler["command"], self.active / "hooks/rtk.py", host))
+                           or (not windows and len(tokens) == 4 and tokens[1] == str(self.active / "hooks/rtk.py")))
                     native = host == "claude" and tokens == ["rtk", "hook", "claude"]
                     legacy = host == "codex" and len(tokens) == 2 and tokens[1] == str(self.codex / "hooks/rtk-pretooluse.py")
+                    if windows and existing_handler.get("commandWindows", existing_handler["command"]) not in known_commands | {existing_handler["command"]}:
+                        raise Conflict(f"Hook Windows RTK incompatível: {path}")
                     if not (own or native or legacy):
                         raise Conflict(f"Hook contendo RTK não reconhecido: {path}")
                 existing[:] = [item for item in existing if item not in compressors]
@@ -424,14 +518,16 @@ class Installer:
             toml_path = self.codex / "config.toml"
             if toml_path.is_symlink():
                 raise Conflict(f"TOML é symlink: {toml_path}")
-            text = toml_path.read_text() if toml_path.exists() else ""
+            text = toml_path.read_text(encoding="utf-8") if toml_path.exists() else ""
             config = tomllib.loads(text)
             if config.get("hooks", {}).get("PreToolUse"):
                 raise Conflict("Hooks inline do Codex encontrados. Reconcilie RTK antes de registrar hooks.json.")
-            expected = {"command": tools["codegraph"] or "codegraph", "args": ["serve", "--mcp"]}
+            mcp_command = tool_command(tools["codegraph"] or "codegraph")
+            expected = {"command": mcp_command[0], "args": [*mcp_command[1:], "serve", "--mcp"]}
             server = config.get("mcp_servers", {}).get("codegraph")
             if server is None:
-                text += "\n[mcp_servers.codegraph]\ncommand = " + json.dumps(expected["command"]) + '\nargs = ["serve", "--mcp"]\n'
+                text += ("\n[mcp_servers.codegraph]\ncommand = " + json.dumps(expected["command"], ensure_ascii=False)
+                         + "\nargs = " + json.dumps(expected["args"], ensure_ascii=False) + "\n")
                 tomllib.loads(text)
                 add(toml_path, text.encode())
             elif server.get("args") != expected["args"] or server.get("command") not in (expected["command"], "codegraph") or server.get("enabled") is False:
@@ -515,7 +611,9 @@ class Installer:
             if path:
                 continue
             spec = self.manifest[name]
-            artifact = spec["artifacts"][platform.machine()] if name == "rtk" else spec
+            windows = platform.system() == "Windows"
+            architecture = "windows-x86_64" if windows else platform.machine()
+            artifact = spec["artifacts"][architecture] if name == "rtk" else spec
             data = download(artifact)
             prefix = runtime / name / spec["version"]
             parent_guard(prefix / "bin/placeholder")
@@ -523,25 +621,35 @@ class Installer:
             with tempfile.TemporaryDirectory(prefix="cheapskate-download-") as temporary:
                 tmp = Path(temporary)
                 if name == "rtk":
-                    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-                        members = [member for member in archive.getmembers() if Path(member.name).name == "rtk" and member.isfile()]
-                        if len(members) != 1:
-                            raise Conflict("Artefato RTK não contém um executável único")
-                        binary = archive.extractfile(members[0]).read()
-                    atomic_write(prefix / "bin/rtk", binary, 0o700)
+                    if windows:
+                        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                            members = [member for member in archive.infolist() if Path(member.filename).name == "rtk.exe" and not member.is_dir()]
+                            if len(members) != 1:
+                                raise Conflict("Artefato RTK não contém um executável único")
+                            binary = archive.read(members[0])
+                    else:
+                        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                            members = [member for member in archive.getmembers() if Path(member.name).name == "rtk" and member.isfile()]
+                            if len(members) != 1:
+                                raise Conflict("Artefato RTK não contém um executável único")
+                            binary = archive.extractfile(members[0]).read()
+                    atomic_write(self.runtime_tool(name), binary, 0o700)
                 elif name == "codegraph":
                     archive = tmp / "codegraph.tgz"
                     archive.write_bytes(data)
-                    subprocess.run(["npm", "install", "--prefix", str(prefix), str(archive)], check=True)
-                    prefix.joinpath("bin").mkdir(exist_ok=True)
-                    atomic_write(prefix / "bin/codegraph",
-                                 (f"#!/bin/sh\nexec {shlex.quote(str(prefix / 'node_modules/.bin/codegraph'))} \"$@\"\n").encode(), 0o700)
+                    subprocess.run([external_command("npm"), "install", "--prefix", str(prefix), str(archive)], check=True)
+                    if windows:
+                        codegraph_windows_command(self.runtime_tool(name))
+                    else:
+                        prefix.joinpath("bin").mkdir(exist_ok=True)
+                        atomic_write(self.runtime_tool(name),
+                                     (f"#!/bin/sh\nexec {shlex.quote(str(prefix / 'node_modules/.bin/codegraph'))} \"$@\"\n").encode(), 0o700)
                 else:
                     wheel = tmp / "graphifyy-0.9.63-py3-none-any.whl"
                     wheel.write_bytes(data)
                     env = {**os.environ, "PIPX_HOME": str(prefix / "pipx"), "PIPX_BIN_DIR": str(prefix / "bin")}
-                    subprocess.run(["pipx", "install", str(wheel)], env=env, check=True)
-            tools[name] = str(prefix / f"bin/{name}")
+                    subprocess.run([external_command("pipx"), "install", str(wheel)], env=env, check=True)
+            tools[name] = str(self.runtime_tool(name))
             if version(tools[name]) != spec["version"]:
                 raise Conflict(f"Versão instalada de {name} não corresponde ao manifesto")
             print(f"Dependência disponível: {name} {spec['version']}. Runtime preservado em {prefix}.")
@@ -571,7 +679,7 @@ class Installer:
         self.codex.mkdir(parents=True, exist_ok=True)
 
         def query(*args):
-            result = subprocess.run(["codex", "plugin", *args, "--json"], env=env,
+            result = subprocess.run([external_command("codex"), "plugin", *args, "--json"], env=env,
                                     capture_output=True, text=True, check=False)
             if result.returncode:
                 raise Conflict(f"Consulta do plugin falhou: {result.stderr.strip()}")
@@ -631,7 +739,7 @@ class Installer:
             effects["pending"] = command
             atomic_write(effects_path, json_bytes(effects))
             try:
-                subprocess.run(command, env=env, check=True)
+                subprocess.run([external_command(command[0]), *command[1:]], env=env, check=True)
             except subprocess.SubprocessError:
                 raise Conflict(f"Instalação externa falhou. Passos concluídos preservados: {effects['completed']}. "
                                f"Consulte {effects_path}; execute novamente para retomar.") from None
@@ -667,7 +775,7 @@ def main():
     parser.add_argument("--with-team", action="store_true", help="Instala o plugin opcional sem configurar agentes")
     args = parser.parse_args()
     if platform.system() not in ("Darwin", "Windows"):
-        raise Conflict("Esta versão suporta macOS; outras plataformas não foram validadas.")
+        raise Conflict("Esta versão suporta macOS e Windows x64; outras plataformas não foram validadas.")
     installer = Installer(args.home)
     if args.with_team and args.command not in ("install", "update"):
         raise Conflict("--with-team só pode ser usado com install/update")
@@ -680,10 +788,8 @@ def main():
     elif installer.registry["profile"] == "full" and args.instructions_only and args.command == "install":
         raise Conflict("Perfil completo já instalado; remova antes de trocar para somente instruções")
 
-    if WINDOWS:
-        if args.with_team or (args.command == "install" and full) or installer.registry["profile"] == "full":
-            raise Conflict("Windows suporta somente --instructions-only nesta versão.")
-        full = False
+    if WINDOWS and platform.machine().lower() not in ("amd64", "x86_64"):
+        raise Conflict("Windows: somente arquitetura x64 suportada.")
 
     if args.command in ("check", "audit"):
         installer.verify_owned()
@@ -730,8 +836,9 @@ def main():
             tools = installer.tools()
             for name, command in (("codegraph", "npm"), ("graphify", "pipx")):
                 if not tools[name] and not shutil.which(command):
+                    bootstrap = "powershell -File scripts/bootstrap.ps1" if platform.system() == "Windows" else "bash scripts/bootstrap.sh"
                     raise Conflict(f"Instale {command} para provisionar {name}. "
-                                   "No clone do Cheapskate, execute bash scripts/bootstrap.sh.")
+                                   f"No clone do Cheapskate, execute {bootstrap}.")
         desired = installer.desired(full, tools)
         changes = installer.changes(desired)
     elif args.command == "uninstall":

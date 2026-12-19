@@ -42,7 +42,8 @@ def main():
         run("install")
         assert installed == registry.read_bytes(), "Second install changed managed state"
         for name in ("rtk", "codegraph", "graphify"):
-            subprocess.run([str(home / f".local/bin/{name}"), "--version"], env=env, check=True)
+            launcher = home / f".local/bin/{name}{'.cmd' if os.name == 'nt' else ''}"
+            subprocess.run([str(launcher), "--version"], env=env, check=True)
         run("uninstall")
         assert not (home / ".codex/AGENTS.md").exists()
         run("rollback")

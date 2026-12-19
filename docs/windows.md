@@ -1,8 +1,23 @@
 # Windows installation and recovery
 
-The instructions profile supports native Windows 11 x64 with Python 3.11+.
-Use a regular user account and a local NTFS user directory. If Python is not
-registered with `py`, invoke your Python 3.11+ executable directly.
+Native Windows 11 x64 uses the same installer and recovery process as macOS.
+Use a regular user account and a local NTFS user directory. Preview the guided
+setup in PowerShell before installing prerequisites or modifying your PATH.
+
+```powershell
+.\scripts\bootstrap.ps1 -DryRun
+.\scripts\bootstrap.ps1
+```
+
+The setup reuses existing Python 3.11+, Node.js/npm, pipx, Codex and Claude Code.
+If components are missing, it displays the plan and asks before installation.
+WinGet supplies Python and Claude Code, Node uses its official x64 LTS ZIP and
+checksum, pipx uses Python, and Codex uses its official npm package. The user
+PATH is updated, and each client login is voluntary. Package installation,
+PATH changes and client logins remain after rollback or uninstall.
+
+For instructions alone, invoke the Python installer directly. If Python is
+not registered with `py`, use your Python 3.11+ executable directly.
 
 ```powershell
 py -3.11 scripts/cheapskate.py install --instructions-only --dry-run
@@ -31,5 +46,18 @@ py -3.11 scripts/cheapskate.py uninstall --dry-run
 py -3.11 scripts/cheapskate.py uninstall
 ```
 
-The installer currently enables the instructions profile on Windows. Full
-integrations and the optional team plugin remain available on macOS.
+For the full profile, use `install` without `--instructions-only`. The installer
+verifies the pinned RTK x64 ZIP, installs CodeGraph's Windows package through
+npm and Graphify through pipx, and copies the pinned Windows Graphify skill.
+`--with-team` also registers the optional Personal Agent Team plugin.
+
+The RTK hook supplies Codex with command hints and rewrites supported Claude
+Code commands with normal permission processing. On Windows it restricts
+automatic mappings to known external commands such as Git, npm and ripgrep.
+PowerShell aliases, expressions and arbitrary cmdlets continue through their
+normal shell. Trust the Codex hook in `/hooks` and start new client sessions.
+
+Run the opt-in tool smoke test with `py -3.11 tests/smoke_installer.py --run`.
+It uses a temporary home and verifies the pinned tools without model calls.
+Actual authenticated client and hook behavior on a Windows 11 user machine
+still needs independent validation before a release can claim full parity.

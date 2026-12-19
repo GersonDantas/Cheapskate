@@ -2,13 +2,14 @@
 """Rewrite simple read/test shell calls with RTK's own command mapping."""
 
 import json
+import os
 import re
 import subprocess
 import sys
 
 
 def rewrite(event, rtk, host="claude"):
-    if event.get("tool_name") != "Bash":
+    if event.get("tool_name") not in ("Bash", "PowerShell"):
         return None
     inputs = event.get("tool_input")
     command = inputs.get("command") if isinstance(inputs, dict) else None
@@ -20,6 +21,12 @@ def rewrite(event, rtk, host="claude"):
         r"(?:cargo\s+(?:test|check|clippy)|go\s+test|pytest)\b",
         r"(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|lint|check))\b",
     )
+    # Native PowerShell has aliases and different syntax for Unix file commands.
+    # Limit rewriting there to familiar external executables.
+    if os.name == "nt" or event.get("tool_name") == "PowerShell":
+        allowed = (r"(?:rg|fd)\b", *allowed[1:])
+        if re.search(r"[(){}]", command):
+            return None
     if not any(re.match(pattern, command.strip()) for pattern in allowed):
         return None
     try:
