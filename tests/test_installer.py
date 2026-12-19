@@ -1,10 +1,10 @@
 """Exercise installation and recovery entirely in temporary directories."""
 
-import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location("installer", ROOT / "scripts/cheapskate.py")
 M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
@@ -50,6 +51,7 @@ class InstallerTests(unittest.TestCase):
         original.parent.mkdir(parents=True)
         original.write_text("User instructions\n")
         original.chmod(0o640)
+        original_acl = M.windows_acl(original) if M.WINDOWS else None
         unrelated = self.home / ".config/ai-instructions/private-notes.md"
         unrelated.parent.mkdir(parents=True)
         unrelated.write_text("keep")
@@ -62,7 +64,10 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.cli("audit").returncode, 0)
         installer.uninstall()
         self.assertEqual(original.read_text(), "User instructions\n")
-        self.assertEqual(original.stat().st_mode & 0o777, 0o640)
+        if M.WINDOWS:
+            self.assertEqual(M.windows_acl(original), original_acl)
+        else:
+            self.assertEqual(original.stat().st_mode & 0o777, 0o640)
         self.assertEqual(unrelated.read_text(), "keep")
 
     def test_edit_blocks_all_mutations(self):
@@ -74,6 +79,7 @@ class InstallerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
         self.assertEqual((installer.codex / "AGENTS.md").read_text(), "later edit")
 
+    @unittest.skipIf(M.WINDOWS, "Windows rejects all reparse points and may prohibit symlink creation")
     def test_symlink_and_broken_symlink(self):
         installer = self.installer
         path = installer.codex / "AGENTS.md"
@@ -88,12 +94,14 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(M.Conflict):
             installer.desired()
 
+    @unittest.skipIf(M.WINDOWS, "Windows junction tested separately")
     def test_symlink_parent_refused(self):
         self.home.mkdir(parents=True)
         (self.home / ".config").symlink_to(Path(self.temp.name))
         with self.assertRaises(M.Conflict):
             self.installer.desired()
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_invalid_json_toml_fail_before_apply(self):
         self.installer.codex.mkdir(parents=True)
         self.installer.codex.joinpath("config.toml").write_text("[broken")
@@ -126,6 +134,7 @@ class InstallerTests(unittest.TestCase):
         changes = installer.changes(installer.desired())
         transaction = {"status": "applying", "changes": changes,
                        "previous": installer.registry, "next": {}}
+        installer.prepare_state()
         M.atomic_write(installer.transaction_path, M.json_bytes(transaction))
         M.restore(Path(changes[0]["path"]), changes[0]["after"])
         result = self.cli("install", "--instructions-only", "--yes")
@@ -135,12 +144,123 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(Path(changes[0]["path"]).exists())
 
     def test_lock_rejects_concurrent_operation(self):
-        self.installer.state.mkdir(parents=True)
-        with (self.installer.state / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.installer.prepare_state()
+        lock_path = self.installer.state / "lock"
+        if M.WINDOWS:
+            lock_path.touch()
+            M.set_windows_acl(lock_path, M.private_windows_acl())
+        with lock_path.open("a+b") as lock:
+            M.acquire_lock(lock)
             result = self.cli("install", "--instructions-only", "--yes")
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((self.installer.codex / "AGENTS.md").exists())
+        self.assertEqual(self.cli("install", "--instructions-only", "--yes").returncode, 0)
+
+    @unittest.skipUnless(M.WINDOWS, "Native Windows ACL roundtrip")
+    def test_windows_private_acl_roundtrip(self):
+        import windows_security as security
+        directory = self.home / "private"
+        directory.mkdir(parents=True)
+        for path, is_directory in ((directory, True), (directory / "file.txt", False)):
+            with self.subTest(path=path.name):
+                if not is_directory:
+                    path.touch()
+                expected = security.private_windows_acl(is_directory)
+                try:
+                    security.set_windows_acl(path, expected)
+                except OSError:
+                    self.fail(f"Expected DACL {expected}; actual {security.windows_security_descriptor(path, 4)}")
+                self.assertEqual(security.windows_acl(path), expected)
+                self.assertTrue(security.is_private_windows_path(path, is_directory))
+                # A different trustee, protection flag, or access mask remains distinct.
+                self.assertNotEqual(security.normalize_dacl(expected.replace("D:P", "D:", 1)), expected)
+                self.assertNotEqual(security.normalize_dacl(expected.replace(";;;SY", ";;;WD")), expected)
+                self.assertNotEqual(security.normalize_dacl(expected.replace(";FA;", ";FR;")), expected)
+                self.assertEqual(security.normalize_dacl(expected.replace("D:P", "D:PAI", 1)), expected)
+
+    @unittest.skipUnless(M.WINDOWS, "Native Windows ACL and junction tests")
+    def test_windows_restrictive_acl_and_read_only(self):
+        path = self.installer.codex / "AGENTS.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"personal instructions")
+        M.set_windows_acl(path, M.private_windows_acl())
+        self.assertEqual(self.cli("install", "--instructions-only", "--yes").returncode, 0)
+        self.assertEqual(M.windows_acl(path), M.private_windows_acl())
+        self.assertEqual(self.cli("update", "--yes").returncode, 0)
+        self.assertEqual(M.windows_acl(self.installer.transaction_path), M.private_windows_acl())
+        self.assertEqual(self.cli("uninstall", "--yes").returncode, 0)
+        self.assertEqual(path.read_bytes(), b"personal instructions")
+        self.assertEqual(M.windows_acl(path), M.private_windows_acl())
+        path.chmod(stat.S_IREAD)
+        try:
+            self.assertNotEqual(self.cli("install", "--instructions-only", "--yes").returncode, 0)
+            self.assertEqual(path.read_bytes(), b"personal instructions")
+        finally:
+            path.chmod(stat.S_IWRITE)
+
+    @unittest.skipUnless(M.WINDOWS, "Native Windows junction test")
+    def test_windows_reparse_parent_refused(self):
+        self.home.mkdir(parents=True)
+        target = Path(self.temp.name) / "outside"
+        target.mkdir()
+        junction = self.home / ".config"
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(target)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        try:
+            self.assertNotEqual(self.cli("install", "--instructions-only", "--yes").returncode, 0)
+            self.assertFalse(list(target.iterdir()))
+        finally:
+            junction.rmdir()
+
+    @unittest.skipUnless(M.WINDOWS, "Windows native launcher")
+    def test_windows_unicode_launcher(self):
+        self.home = self.home.with_name("user café 日本")
+        with patch.dict(os.environ, {"PYTHONUTF8": "1"}):
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/cheapskate.py"),
+                                     "install", "--instructions-only", "--yes", "--home", str(self.home)],
+                                    capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher = self.home / ".local/bin/cheapskate.cmd"
+        result = subprocess.run(f'cmd.exe /d /s /c ""{launcher}" check --home "{self.home}""',
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(M.WINDOWS, "Windows private owner validation")
+    def test_windows_state_owner_refused(self):
+        import windows_security as security
+        self.installer.prepare_state()
+        with patch.object(security, "windows_owner", return_value="O:S-1-5-21-100-200-300-400"):
+            with self.assertRaises(M.Conflict):
+                M.Installer(self.home)
+
+    @unittest.skipUnless(M.WINDOWS, "Windows root alias validation")
+    def test_windows_home_root_alias_refused(self):
+        with self.assertRaises(M.Conflict):
+            M.Installer(Path(self.home.anchor) / "Users" / "..")
+
+    @unittest.skipUnless(M.WINDOWS, "Windows EFS attribute validation")
+    def test_windows_encrypted_snapshot_refused(self):
+        from types import SimpleNamespace
+        path = self.home / "secret.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"encrypted fixture")
+        actual_lstat = type(path).lstat
+        actual = actual_lstat(path)
+        encrypted = SimpleNamespace(st_file_attributes=actual.st_file_attributes | stat.FILE_ATTRIBUTE_ENCRYPTED,
+                                    st_mode=actual.st_mode)
+        def lstat(candidate):
+            return encrypted if candidate == path else actual_lstat(candidate)
+        with patch.object(type(path), "lstat", lstat), patch.object(type(path), "read_bytes") as read:
+            with self.assertRaises(M.Conflict):
+                M.snapshot(path)
+            read.assert_not_called()
+
+    @unittest.skipUnless(M.WINDOWS, "Windows CLI restrictions")
+    def test_windows_complete_profile_refused_without_mutation(self):
+        self.assertNotEqual(self.cli("install", "--yes").returncode, 0)
+        self.assertNotEqual(self.cli("install", "--instructions-only", "--with-team", "--yes").returncode, 0)
+        self.assertFalse(self.home.exists())
 
     def test_custom_host_directories(self):
         os.environ["CODEX_HOME"] = str(self.home / "custom codex")
@@ -150,6 +270,7 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((installer.codex / "AGENTS.md").exists())
         self.assertFalse((self.home / ".codex").exists())
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_full_merge_and_idempotence(self):
         installer = self.installer
         installer.claude.mkdir(parents=True)
@@ -172,6 +293,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(config.read_text(), 'model = "user-choice"\n')
         self.assertTrue(json.loads(settings.read_text())["userKey"])
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_check_preserves_external_skill_without_pinned_references(self):
         tools = {name: "/bin/true" for name in ("rtk", "codegraph", "graphify")}
         for host in (self.installer.codex, self.installer.claude):
@@ -203,6 +325,7 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(M.Conflict):
                 M.download({"url": "https://example.org/data", "sha256": "0" * 64})
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_unknown_hook_refused_and_native_migrated(self):
         installer = self.installer
         settings = installer.claude / "settings.json"
@@ -236,6 +359,7 @@ class InstallerTests(unittest.TestCase):
         installer.recover(M.read_json(installer.transaction_path, {}))
         self.assertEqual(path.read_bytes(), original)
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_local_binary_is_not_wrapped_recursively(self):
         installer = self.installer
         local = self.home / ".local/bin/graphify"
@@ -244,6 +368,7 @@ class InstallerTests(unittest.TestCase):
         tools = {"rtk": "/bin/true", "codegraph": "/bin/true", "graphify": str(local)}
         self.assertNotIn(str(local), installer.desired(True, tools))
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_existing_team_skips_all_install_commands(self):
         installer = self.installer
         result = subprocess.CompletedProcess([], 0, json.dumps({"installed": [{
@@ -255,6 +380,7 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("list", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], str(installer.codex))
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_incomplete_team_snapshot_refused(self):
         installer = self.installer
         directory = installer.state / "team" / installer.manifest["team"]["revision"]
@@ -265,6 +391,7 @@ class InstallerTests(unittest.TestCase):
                 installer.install_team()
             self.assertEqual(run.call_count, 1)
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_plugin_failure_records_remaining_effects(self):
         installer = self.installer
         directory = installer.state / "team" / installer.manifest["team"]["revision"]
@@ -291,6 +418,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("marketplace", effects["completed"][0])
         self.assertIsNotNone(effects["pending"])
 
+    @unittest.skipIf(M.WINDOWS, "Complete profile Windows support is pending")
     def test_managed_config_blocks_external_plugin_mutation(self):
         installer = self.installer
         path = installer.codex / "config.toml"
