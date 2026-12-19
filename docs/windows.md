@@ -61,3 +61,22 @@ Run the opt-in tool smoke test with `py -3.11 tests/smoke_installer.py --run`.
 It uses a temporary home and verifies the pinned tools without model calls.
 Actual authenticated client and hook behavior on a Windows 11 user machine
 still needs independent validation before a release can claim full parity.
+
+## Evaluations
+
+The same synthetic-suite and real-prompt approval controls apply on Windows.
+Use Python directly from PowerShell:
+
+```powershell
+py -3.11 scripts/eval-suite.py
+py -3.11 scripts/collect-real-prompts.py
+py -3.11 scripts/integration-smoke.py
+```
+
+The preview commands do not run models. A selected evaluation run requires the
+same explicit `--run`, client execution cap and, for real prompts, reviewed
+SHA-256 as on macOS. Windows uses private ACLs for evaluation output and
+temporary credential copies, and a Job Object terminates timed-out client
+process trees. The integration smoke supports the native managed launchers.
+Use `--run` on the integration smoke only to execute the local Git, RTK and
+CodeGraph checks. Real-prompt previews remain local until reviewed and approved.

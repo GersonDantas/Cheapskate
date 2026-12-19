@@ -9,10 +9,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import tempfile
 import time
+
+from evaluation_process import executable, normalize_answer_file, private_directory, private_output_file, process_tree, protect_temporary_directory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,7 +130,7 @@ def build_shared(directory):
 
 def client_version(host):
     try:
-        result = subprocess.run([host, "--version"], capture_output=True, text=True,
+        result = subprocess.run(executable([host, "--version"]), capture_output=True, encoding="utf-8",
                                 timeout=15, check=False)
         return result.stdout.strip() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
@@ -137,33 +138,28 @@ def client_version(host):
 
 
 def run_process(command, env, cwd, stdout, stderr, timeout):
-    with stdout.open("w") as out, stderr.open("w") as err:
-        process = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                                   stdout=out, stderr=err, start_new_session=True)
-        try:
-            return process.wait(timeout=timeout), False
-        except subprocess.TimeoutExpired:
+    private_output_file(stdout)
+    private_output_file(stderr)
+    with stdout.open("wb") as out, stderr.open("wb") as err:
+        with process_tree(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=out, stderr=err) as process:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=2)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
+                return process.wait(timeout=timeout), False
+            except subprocess.TimeoutExpired:
                 pass
-            finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
-            return process.returncode, True
+        return process.returncode, True
 
 
 def evaluate(host, label, instructions, prompt, output_dir, temporary, model, effort, timeout, version, auth_unavailable=False):
-    output_dir.mkdir(parents=True, exist_ok=True)
+    private_directory(output_dir, exist_ok=True)
     raw = output_dir / f"{host}-{label}.{'jsonl' if host == 'codex' else 'json'}"
     stderr = output_dir / f"{host}-{label}.stderr.txt"
     answer = output_dir / f"{host}-{label}.md"
+    if answer.exists() or answer.is_symlink():
+        private_output_file(answer)
+        answer.unlink()
     project = temporary / label / "project"
-    project.mkdir(parents=True)
+    private_directory(project)
     env = os.environ.copy()
     metrics = {"schema": 1, "host": host, "arm": label, "scope": "text-instructions",
                "client_version": version, "model_requested": model, "effort_requested": effort,
@@ -177,10 +173,11 @@ def evaluate(host, label, instructions, prompt, output_dir, temporary, model, ef
             raise ValueError("Client authentication unavailable")
         if host == "codex":
             home = temporary / label / "codex-home"
-            home.mkdir()
+            private_directory(home)
             auth = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "auth.json"
             if not auth.is_file():
                 raise ValueError("Codex authentication file unavailable")
+            private_output_file(home / "auth.json")
             (home / "auth.json").write_bytes(auth.read_bytes())
             (home / "AGENTS.md").write_bytes(instructions)
             env["CODEX_HOME"] = str(home)
@@ -197,25 +194,26 @@ def evaluate(host, label, instructions, prompt, output_dir, temporary, model, ef
         metrics["exit_code"] = returncode
         metrics["status"] = "timeout" if timed_out else "failed" if returncode else "completed"
         try:
-            parsed = parse_usage(host, raw.read_text())
+            parsed = parse_usage(host, raw.read_text(encoding="utf-8", errors="replace"))
             metrics.update(parsed)
             if metrics["status"] == "completed" and parsed["client_reported_failure"]:
                 metrics["status"] = "failed"
             if host == "claude":
-                result = json.loads(raw.read_text())
+                result = json.loads(raw.read_text(encoding="utf-8", errors="replace"))
                 if isinstance(result.get("result"), str):
-                    answer.write_text(result["result"])
+                    answer.write_text(result["result"], encoding="utf-8")
                 metrics["cli_cost_usd"] = result.get("total_cost_usd")
         except (ValueError, TypeError):
             if metrics["status"] == "completed":
                 metrics["status"] = "invalid_output"
         if answer.exists():
+            normalize_answer_file(answer)
             metrics["answer_bytes"] = answer.stat().st_size
             metrics["answer_sha256"] = digest(answer.read_bytes())
         else:
             if metrics["status"] == "completed":
                 metrics["status"] = "missing_answer"
-        failure_text = (stderr.read_text() if stderr.exists() else "") + (raw.read_text() if raw.exists() else "")
+        failure_text = (stderr.read_text(encoding="utf-8", errors="replace") if stderr.exists() else "") + (raw.read_text(encoding="utf-8", errors="replace") if raw.exists() else "")
         if metrics["status"] != "completed" and any(word in failure_text.lower() for word in ("oauth", "not logged in", "authentication", "unauthorized")):
             metrics["failure_category"] = "authentication"
     except (OSError, ValueError) as error:
@@ -223,7 +221,8 @@ def evaluate(host, label, instructions, prompt, output_dir, temporary, model, ef
         metrics["failure_category"] = "authentication" if "authentication" in str(error) else "client_setup"
     finally:
         metrics["duration_seconds"] = round(time.monotonic() - started, 3)
-        (output_dir / f"{host}-{label}-metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+        private_output_file(output_dir / f"{host}-{label}-metrics.json")
+        (output_dir / f"{host}-{label}-metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     return metrics
 
 
@@ -253,12 +252,13 @@ def main():
     auth_unavailable = False
     if args.host == "claude":
         try:
-            status = subprocess.run(["claude", "auth", "status", "--json"], capture_output=True,
-                                    text=True, timeout=15, check=False)
+            status = subprocess.run(executable(["claude", "auth", "status", "--json"]), capture_output=True,
+                                    encoding="utf-8", timeout=15, check=False)
             auth_unavailable = json.loads(status.stdout).get("loggedIn") is False
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
     with tempfile.TemporaryDirectory(prefix="cheapskate-eval-") as temporary:
+        protect_temporary_directory(temporary)
         root = Path(temporary).resolve()
         output = Path(os.environ["EVAL_OUTPUT_DIR"]).absolute() if os.environ.get("EVAL_OUTPUT_DIR") else root / "artifacts"
         sequence = ("before", "after") if order == "before-first" else ("after", "before")
@@ -276,7 +276,7 @@ def main():
             answers = {}
             for label in ("before", "after"):
                 path = output / f"{args.host}-{label}.md"
-                answers[label] = path.read_text() if path.is_file() else ""
+                answers[label] = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
                 print(f"\n--- {label} answer ---\n{answers[label]}")
             print("\n--- answer diff ---")
             print("".join(difflib.unified_diff(

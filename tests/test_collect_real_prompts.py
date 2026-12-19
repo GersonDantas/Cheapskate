@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location(
     "collect_real_prompts", ROOT / "scripts/collect-real-prompts.py"
 )
@@ -26,6 +28,8 @@ def main() -> int:
     assert "super-secret-token-value" not in sanitized
     assert "/Users/example" not in sanitized
     assert "123456789012" not in sanitized
+    cleaned, _ = MODULE.sanitize(r"path C:\Users\First Last\private")
+    assert "First Last" not in cleaned
     assert "review_repository_and_company_names" in flags
     for secret in ('{"token": "super-secret-token-value"}',
                    '{"token": "first\\\" remaining secret"}',
