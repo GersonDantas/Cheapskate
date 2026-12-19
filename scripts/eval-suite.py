@@ -9,11 +9,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from evaluation_report import generate
+from evaluation_process import private_directory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,8 +24,8 @@ SOURCES = {
     "real": ROOT / "evals/local/real-prompt-preview.jsonl",
 }
 EVALUATORS = {
-    "codex": ROOT / "scripts/eval-instructions.sh",
-    "claude": ROOT / "scripts/eval-claude-instructions.sh",
+    "codex": ROOT / "scripts/eval-pair.py",
+    "claude": ROOT / "scripts/eval-pair.py",
 }
 
 
@@ -110,11 +112,11 @@ def main() -> int:
 
     run_name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_root = args.output_dir / run_name
-    run_root.mkdir(parents=True, exist_ok=False)
+    private_directory(run_root)
     (run_root / "source-sha256.txt").write_text(source_sha + "\n", encoding="utf-8")
     source_hashes = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                      for path in [ROOT / "scripts/eval-pair.py", ROOT / "scripts/evaluation_report.py",
-                                  ROOT / "scripts/eval-suite.py", ROOT / "dependencies.json"] if path.exists()}
+                                  ROOT / "scripts/eval-suite.py", ROOT / "scripts/evaluation_process.py", ROOT / "dependencies.json"] if path.exists()}
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False)
     dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=False)
     (run_root / "run.json").write_text(json.dumps({"schema": 1, "source_sha256": source_sha,
@@ -128,9 +130,10 @@ def main() -> int:
         for repetition in range(1, args.repeat + 1):
             for host in hosts:
                 case_dir = run_root / case["id"] / f"run-{repetition}" / host
-                case_dir.mkdir(parents=True)
+                private_directory(case_dir)
                 env = os.environ.copy()
-                env["EVAL_OUTPUT_DIR"] = str(case_dir)
+                env["EVAL_OUTPUT_DIR"] = str(case_dir.resolve())
+                env["PYTHONIOENCODING"] = "utf-8"
                 order = args.order
                 if order == "alternate":
                     order = "before-first" if host_pair_counts[host] % 2 == 0 else "after-first"
@@ -143,7 +146,7 @@ def main() -> int:
                 try:
                     with (case_dir / "evaluator.log").open("w", encoding="utf-8") as log:
                         subprocess.run(
-                            ["sh", str(EVALUATORS[host]), case["prompt"]],
+                            [sys.executable, str(EVALUATORS[host]), host, case["prompt"]],
                             env=env,
                             stdout=log,
                             stderr=subprocess.STDOUT,

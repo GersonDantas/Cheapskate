@@ -11,6 +11,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from evaluation_process import private_directory, private_output_file
+
 
 HOME = Path.home()
 INJECTED_PREFIXES = (
@@ -35,7 +37,7 @@ SECRET_PATTERNS = (
 EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f-]{27}[0-9a-f]\b", re.I)
 ACCOUNT_ID = re.compile(r"(?<!\d)\d{10,18}(?!\d)")
-HOME_PATH = re.compile(r"/(?:Users|home)/[^/\s]+")
+HOME_PATH = re.compile(r"(?:/(?:Users|home)/[^/\s]+|[a-z]:[\\/]+Users[\\/]+[^\\/\r\n]+)", re.I)
 VOLUME_PATH = re.compile(r"/Volumes/[^/\s]+")
 TEMP_PATH = re.compile(r"/var/folders/[^\s]+")
 NAMED_REFERENCE = re.compile(
@@ -153,7 +155,7 @@ def main() -> int:
         default=Path(__file__).resolve().parents[1] / "evals/local",
     )
     args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    private_directory(args.output_dir, exist_ok=True)
 
     candidates = []
     sources = (
@@ -179,6 +181,8 @@ def main() -> int:
 
     jsonl_path = args.output_dir / "real-prompt-preview.jsonl"
     markdown_path = args.output_dir / "real-prompt-preview.md"
+    private_output_file(jsonl_path)
+    private_output_file(markdown_path)
     with jsonl_path.open("w", encoding="utf-8") as stream:
         for item in candidates:
             stream.write(json.dumps(item, ensure_ascii=False) + "\n")

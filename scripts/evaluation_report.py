@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
+from evaluation_process import private_directory, private_output_file
+
 
 def comparison(before, after, review=None):
     reasons = []
@@ -39,16 +41,17 @@ def comparison(before, after, review=None):
 
 def generate(run_root):
     run_root = Path(run_root)
+    private_directory(run_root, exist_ok=True)
     reviews_path = run_root / "reviews.json"
-    reviews = json.loads(reviews_path.read_text()) if reviews_path.exists() else {}
+    reviews = json.loads(reviews_path.read_text(encoding="utf-8")) if reviews_path.exists() else {}
     pairs = []
     for pair_path in sorted(run_root.glob("*/*/*/pair-run.json")):
-        record = json.loads(pair_path.read_text())
+        record = json.loads(pair_path.read_text(encoding="utf-8"))
         host = record["host"]
         arms = []
         for label in ("before", "after"):
             path = pair_path.parent / f"{host}-{label}-metrics.json"
-            arms.append(json.loads(path.read_text()) if path.exists() else {"status": "missing"})
+            arms.append(json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"status": "missing"})
         key = f"{record['case']}/{record['repetition']}/{host}"
         pairs.append({"case": record["case"], "host": host, "repetition": record["repetition"],
                       "status": record["status"], "arms": arms,
@@ -58,7 +61,8 @@ def generate(run_root):
               "pair_count": len(pairs), "pairs": pairs,
               "client_executions_attempted": sum(bool(arm.get("client_inference_attempted"))
                                                  for pair in pairs for arm in pair["arms"])}
-    (run_root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    private_output_file(run_root / "report.json")
+    (run_root / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     lines = ["# Relatório de avaliação textual", "", "Escopo: instruções e respostas, sem RTK ou grafos integrados.",
              "Os dados validam a coleta. Uma amostra pequena não demonstra economia representativa.", "",
              "| Caso | Cliente | Repetição | Estado | Tokens antes | Tokens depois | Comparação |",
@@ -71,7 +75,8 @@ def generate(run_root):
         lines.append("| " + " | ".join(str(value) if value is not None else "indisponível" for value in values) + " |")
     lines += ["", "Valores ausentes permanecem desconhecidos. Cache e custo informado pelo cliente não equivalem a cobrança verificada.",
               "A revisão humana deve validar os hashes das respostas antes de liberar uma comparação."]
-    (run_root / "report.md").write_text("\n".join(lines) + "\n")
+    private_output_file(run_root / "report.md")
+    (run_root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report
 
 

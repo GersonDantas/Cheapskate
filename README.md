@@ -152,7 +152,8 @@ python3 scripts/collect-real-prompts.py
 
 The collector does not call a model. It redacts common secret and identifier
 patterns, flags named references for human review, limits prompt length, and
-writes mode `0600` files under ignored `evals/local/`.
+writes private files under ignored `evals/local/` (mode `0600` on macOS,
+user-only ACLs on Windows).
 
 Review every generated item and select five to ten IDs. A real-prompt run also
 requires the exact digest of the reviewed file:
@@ -198,8 +199,8 @@ See [architecture](docs/architecture.md) and
 
 ## Project status
 
-The macOS-first implementation is integrated into `master`. Run the offline
-checks with:
+The implementation supports macOS and native Windows x64. Run the offline
+checks on macOS with:
 
 ```sh
 python3 -m unittest discover -s tests -p 'test*.py'
@@ -208,9 +209,9 @@ sh tests/test-evaluators.sh
 python3 tests/test_collect_real_prompts.py
 ```
 
-These checks use temporary directories and simulated clients. The bootstrap's
-coordination has been checked with missing tools, old Python, refusal, failed
-login, and repeated runs. Actual installation on a clean macOS machine, live
-hook behavior, and controlled benchmarks still need independent validation
-before publication. The historical `0.0.1` tag remains unchanged while the
-next release is prepared.
+The CI matrix exercises the installer and evaluators on Windows and macOS,
+the PowerShell bootstrap with simulated clients, and pinned dependency
+installation in a temporary Windows profile. Actual authenticated client
+sessions on Windows 11 and macOS, live hook behavior, and controlled benchmarks
+still need independent validation before a release. The historical `0.0.1`
+tag remains unchanged while the next release is prepared.

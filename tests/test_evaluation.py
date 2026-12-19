@@ -10,9 +10,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def load(name, filename):
@@ -24,6 +26,7 @@ def load(name, filename):
 
 PAIR = load("pair", "eval-pair.py")
 REPORT = load("report", "evaluation_report.py")
+from evaluation_process import executable, private_directory, private_output_file
 
 
 class EvaluationTests(unittest.TestCase):
@@ -99,12 +102,81 @@ class EvaluationTests(unittest.TestCase):
                     "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
                     f"open({str(pid)!r},'w').write(str(p.pid)); time.sleep(60)")
             status, timed_out = PAIR.run_process([sys.executable, "-c", code], os.environ.copy(), root,
-                                                root / "out", root / "err", 0.3)
+                                                root / "out", root / "err", 2 if os.name == "nt" else 0.3)
             self.assertTrue(timed_out)
             self.assertNotEqual(status, 0)
             child = int(pid.read_text())
-            state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True)
-            self.assertTrue(not state.stdout.strip() or state.stdout.strip().startswith("Z"))
+            if os.name == "nt":
+                import ctypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.OpenProcess.restype = ctypes.c_void_p
+                kernel.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+                kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+                handle = kernel.OpenProcess(0x00100000, False, child)
+                if handle:
+                    try:
+                        self.assertEqual(kernel.WaitForSingleObject(handle, 3000), 0)
+                    finally:
+                        kernel.CloseHandle(handle)
+            else:
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True)
+                self.assertTrue(not state.stdout.strip() or state.stdout.strip().startswith("Z"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows DACL validation")
+    def test_private_output_rejects_permissive_existing_permissions(self):
+        from windows_security import private_windows_acl, set_windows_acl, windows_acl
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "with spaces"
+            private_directory(output)
+            self.assertEqual(windows_acl(output), private_windows_acl(directory=True))
+            private_directory(output, exist_ok=True)
+            file = output / "private.txt"
+            private_output_file(file)
+            self.assertEqual(windows_acl(file), private_windows_acl())
+            file.write_text("fixture", encoding="utf-8")
+            permissive = private_windows_acl() + "(A;;FR;;;WD)"
+            set_windows_acl(file, permissive)
+            with self.assertRaises(OSError):
+                private_output_file(file)
+            self.assertEqual(file.read_text(encoding="utf-8"), "fixture")
+
+    @unittest.skipUnless(os.name == "nt", "Windows managed launchers")
+    def test_managed_launchers_resolve_only_verified_native_runtime(self):
+        installer_module = load("installer_fixture", "cheapskate.py")
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            installer = installer_module.Installer(home)
+            installer.prepare_state()
+            rtk = installer.runtime_tool("rtk")
+            codegraph = installer.runtime_tool("codegraph")
+            rtk.parent.mkdir(parents=True)
+            codegraph.parent.mkdir(parents=True)
+            rtk.touch()
+            codegraph.touch()
+            node = codegraph.parent.parent / "node.exe"
+            node.touch()
+            script = codegraph.parent.parent / "lib/dist/bin/codegraph.js"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            launchers = {name: home / ".local/bin" / f"{name}.cmd" for name in ("rtk", "codegraph")}
+            tools = {"rtk": str(rtk), "codegraph": str(codegraph)}
+            desired = {}
+            for name, path in launchers.items():
+                command = installer_module.tool_command(tools[name])
+                content = installer_module.windows_launcher(" ".join('"' + arg.replace("%", "%%") + '"' for arg in command))
+                desired[str(path)] = installer_module.file_state(content, 0o700)
+            installer.apply(desired, True, tools)
+            env = {**os.environ, "PATH": str(launchers["rtk"].parent)}
+            with patch.object(Path, "home", return_value=home), patch.object(
+                    shutil, "which", side_effect=lambda name, path=None: str(launchers[name])):
+                self.assertEqual(executable(["rtk", "git", "status"], env),
+                                 [str(rtk), "git", "status"])
+                self.assertEqual(executable(["codegraph", "serve", "--mcp"], env),
+                                 [str(node), "--liftoff-only", "--disable-warning=ExperimentalWarning",
+                                  str(script), "serve", "--mcp"])
+                launchers["rtk"].write_text("modified", encoding="utf-8")
+                with self.assertRaises(OSError):
+                    executable(["rtk"], env)
 
     def test_cap_before_any_inference(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -121,10 +193,14 @@ class EvaluationTests(unittest.TestCase):
             root = Path(temporary)
             scripts = root / "scripts"
             scripts.mkdir()
-            for name in ("eval-suite.py", "eval-pair.py", "evaluation_report.py", "eval-instructions.sh", "eval-claude-instructions.sh"):
+            for name in ("eval-suite.py", "eval-pair.py", "evaluation_report.py", "evaluation_process.py", "eval-instructions.sh", "eval-claude-instructions.sh"):
                 shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+            if os.name == "nt":
+                shutil.copyfile(ROOT / "scripts/windows_security.py", scripts / "windows_security.py")
             (root / "evals").mkdir()
-            (root / "evals/synthetic.jsonl").write_text('{"id":"sample","prompt":"synthetic"}\n')
+            prompt = 'synthetic " & echo SECRET | %PATH% ^ !'
+            (root / "evals/synthetic.jsonl").write_text(
+                json.dumps({"id": "sample", "prompt": prompt}) + "\n", encoding="utf-8")
             before = root / "evals/baseline/codex/AGENTS.md"
             before.parent.mkdir(parents=True)
             before.write_text("baseline")
@@ -142,6 +218,7 @@ class EvaluationTests(unittest.TestCase):
                 'import sys,json,pathlib\n'
                 'if "--version" in sys.argv: print("fake 1.0.0")\n'
                 'else:\n'
+                f' assert sys.argv[-1] == {prompt!r}\n'
                 ' pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text("answer")\n'
                 ' print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}))\n')
             claude = fake / "claude"
@@ -150,8 +227,24 @@ class EvaluationTests(unittest.TestCase):
                 'if "--version" in sys.argv: print("fake 1.0.0")\n'
                 'elif "status" in sys.argv: print(json.dumps({"loggedIn":True}))\n'
                 'else: print(json.dumps({"is_error":True,"result":"synthetic failure"})); sys.exit(1)\n')
-            codex.chmod(0o700)
-            claude.chmod(0o700)
+            if os.name == "nt":
+                if not shutil.which("node.exe"):
+                    self.skipTest("Node required for npm client fixtures")
+                for name, package, source in (("codex", "@openai/codex", codex),
+                                               ("claude", "@anthropic-ai/claude-code", claude)):
+                    script = fake / "node_modules" / package / "fixture.py"
+                    script.parent.mkdir(parents=True)
+                    shutil.copyfile(source, script)
+                    (script.parent / "package.json").write_text(
+                        json.dumps({"name": package, "bin": {name: "fixture.js"}}), encoding="utf-8")
+                    script.with_suffix(".js").write_text(
+                        "const r = require('child_process').spawnSync(" + json.dumps(sys.executable) +
+                        ", [__dirname + '/fixture.py', ...process.argv.slice(2)], {stdio:'inherit'}); process.exit(r.status);",
+                        encoding="utf-8")
+                    (fake / (name + ".cmd")).write_text("@exit /b 99", encoding="utf-8")
+            else:
+                codex.chmod(0o700)
+                claude.chmod(0o700)
             auth = root / "auth"
             auth.mkdir()
             (auth / "auth.json").write_text("{}")
@@ -165,6 +258,26 @@ class EvaluationTests(unittest.TestCase):
             statuses = {pair["host"]: pair["status"] for pair in report["pairs"]}
             self.assertEqual(statuses, {"claude": "failed", "codex": "completed"})
             self.assertEqual(report["client_executions_attempted"], 4)
+            # The same direct pair output can be used twice; inherited permissions
+            # on the Codex-written answer are normalized after each successful arm.
+            direct = root / "direct answers"
+            pair_env = {**env, "EVAL_OUTPUT_DIR": str(direct)}
+            command = [sys.executable, str(scripts / "eval-pair.py"), "codex", prompt]
+            for _ in range(2):
+                result = subprocess.run(command, env=pair_env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((direct / "codex-before.md").read_text(encoding="utf-8"), "answer")
+            # A subsequent run without an answer cannot inherit a previous success.
+            fixture = (fake / "node_modules/@openai/codex/fixture.py") if os.name == "nt" else codex
+            fixture.write_text(fixture.read_text(encoding="utf-8").replace(
+                ' pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text("answer")\n', ""),
+                encoding="utf-8")
+            result = subprocess.run(command, env=pair_env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse((direct / "codex-before.md").exists())
+            metrics = json.loads((direct / "codex-before-metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics["status"], "missing_answer")
+
 
 
 if __name__ == "__main__":
