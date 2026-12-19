@@ -102,10 +102,12 @@ After editing the shared guides or changing the Claude imports in the script, ru
 sh scripts/sync-instructions.sh
 ```
 
-The script refreshes the Claude imports and the generic bundle. Edit
-`codex/AGENTS.md` separately; synchronization leaves it untouched.
-The installer uses it as the Codex base and adds RTK guidance only to the
-installed copy.
+The script refreshes the Claude imports and the generic bundle. Maintain
+`codex/AGENTS.md` and `codex/cheapskate-workflow.md` separately. The installer
+adds the short Codex instructions and RTK guidance to the global
+`AGENTS.md` and installs the detailed guide beside it. The agent reads
+relevant sections when the task calls for them. Codex evaluations copy an
+adjacent guide into the isolated Codex home when present.
 
 ## Preview the evaluation suite
 

@@ -150,7 +150,8 @@ def run_process(command, env, cwd, stdout, stderr, timeout):
         return process.returncode, True
 
 
-def evaluate(host, label, instructions, prompt, output_dir, temporary, model, effort, timeout, version, auth_unavailable=False):
+def evaluate(host, label, instructions, prompt, output_dir, temporary, model, effort, timeout,
+             version, auth_unavailable=False, codex_guide=None):
     private_directory(output_dir, exist_ok=True)
     raw = output_dir / f"{host}-{label}.{'jsonl' if host == 'codex' else 'json'}"
     stderr = output_dir / f"{host}-{label}.stderr.txt"
@@ -180,6 +181,9 @@ def evaluate(host, label, instructions, prompt, output_dir, temporary, model, ef
             private_output_file(home / "auth.json")
             (home / "auth.json").write_bytes(auth.read_bytes())
             (home / "AGENTS.md").write_bytes(instructions)
+            if codex_guide is not None:
+                (home / "cheapskate-workflow.md").write_bytes(codex_guide)
+                metrics["codex_guide_sha256"] = digest(codex_guide)
             env["CODEX_HOME"] = str(home)
             command = ["codex", "exec", "--ephemeral", "--ignore-user-config",
                        "--skip-git-repo-check", "--sandbox", "read-only", "--model", model,
@@ -238,9 +242,15 @@ def main():
     order = os.environ.get("EVAL_ORDER", "before-first")
     if order not in ("before-first", "after-first"):
         raise ValueError("Invalid EVAL_ORDER")
+    guides = {}
     if args.host == "codex":
-        bundles = {"before": Path(os.environ.get("BASELINE_AGENTS", str(ROOT / "evals/baseline/codex/AGENTS.md"))).read_bytes(),
-                   "after": Path(os.environ.get("CANDIDATE_AGENTS", str(ROOT / "codex/AGENTS.md"))).read_bytes()}
+        sources = {"before": Path(os.environ.get("BASELINE_AGENTS", str(ROOT / "evals/baseline/codex/AGENTS.md"))),
+                   "after": Path(os.environ.get("CANDIDATE_AGENTS", str(ROOT / "codex/AGENTS.md")))}
+        bundles = {label: source.read_bytes() for label, source in sources.items()}
+        for label, source in sources.items():
+            guide = source.with_name("cheapskate-workflow.md")
+            if guide.is_file():
+                guides[label] = guide.read_bytes()
         model = os.environ.get("CODEX_EVAL_MODEL", "gpt-6-sol")
         effort = os.environ.get("CODEX_EVAL_EFFORT", "medium")
     else:
@@ -265,7 +275,7 @@ def main():
         results = []
         for label in sequence:
             result = evaluate(args.host, label, bundles[label], args.prompt, output, root,
-                              model, effort, timeout, version, auth_unavailable)
+                              model, effort, timeout, version, auth_unavailable, guides.get(label))
             results.append(result)
             if result.get("failure_category") == "authentication":
                 auth_unavailable = True
