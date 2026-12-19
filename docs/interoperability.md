@@ -1,8 +1,9 @@
 # Codex and Claude Code interoperability
 
-`shared/` is the repository source of truth. Codex receives a generated bundle
-because its instruction discovery uses `AGENTS.md`. Claude Code receives a
-generated file of relative imports so the repository stays portable.
+`shared/` provides the portable policy for Claude Code and generic hosts.
+Codex loads the short `AGENTS.md` and consults `cheapskate-workflow.md`
+when the task needs more detail. Claude Code receives a generated file of
+relative imports so the repository stays portable.
 
 The installer copies sources into `~/.config/ai-instructions`. Global Codex and
 Claude entry points contain generated bundles plus existing user instructions.

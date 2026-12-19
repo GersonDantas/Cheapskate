@@ -322,12 +322,13 @@ class Installer:
     def validate_paths(self, names):
         allowed = {str(self.active / f"shared/{name}-guidelines.md") for name in SHARED}
         allowed.update(str(self.active / name) for name in (
-            "codex/AGENTS.md", "claude/CLAUDE.md", "generic/INSTRUCTIONS.md",
+            "codex/AGENTS.md", "codex/cheapskate-workflow.md", "claude/CLAUDE.md", "generic/INSTRUCTIONS.md",
             "scripts/cheapskate.py", "scripts/windows_security.py", "hooks/rtk.py", "dependencies.json",
             "codex/rtk-guidelines.md", "claude/host-guidelines.md"))
         suffix = ".cmd" if WINDOWS else ""
         allowed.update(str(self.home / f".local/bin/{name}{suffix}") for name in ("cheapskate", "rtk", "codegraph", "graphify"))
-        allowed.update(str(path) for path in (self.codex / "AGENTS.md", self.claude / "CLAUDE.md",
+        allowed.update(str(path) for path in (self.codex / "AGENTS.md",
+            self.codex / "cheapskate-workflow.md", self.claude / "CLAUDE.md",
             self.codex / "hooks.json", self.claude / "settings.json", self.codex / "config.toml",
             self.claude / ".claude.json", self.home / ".claude.json"))
         allowed.update(str(directory / f"skills/{name}/SKILL.md")
@@ -398,10 +399,17 @@ class Installer:
             add(self.active / f"shared/{name}-guidelines.md", content)
         shared = b"\n\n".join(parts)
         codex_base = (self.source / "codex/AGENTS.md").read_bytes()
+        codex_guide = (self.source / "codex/cheapskate-workflow.md").read_bytes()
         rtk = (self.source / "shared/rtk-guidelines.md").read_bytes()
         notes = b"\n\n" + (self.source / "codex/rtk-guidelines.md").read_bytes() if full else b""
         bundle = codex_base + b"\n\n" + rtk + notes
         add(self.active / "codex/AGENTS.md", codex_base)
+        add(self.active / "codex/cheapskate-workflow.md", codex_guide)
+        guide = self.codex / "cheapskate-workflow.md"
+        parent_guard(guide)
+        if str(guide) not in self.registry["files"] and snapshot(guide)["type"] != "absent":
+            raise Conflict(f"Guia do Codex já existe: {guide}")
+        add(guide, codex_guide)
         # Embedded Claude adapter avoids relative-import behavior through a global symlink.
         claude_notes = b"\n\n" + (self.source / "claude/host-guidelines.md").read_bytes() if full else b""
         add(self.active / "claude/CLAUDE.md", shared + claude_notes)

@@ -59,16 +59,34 @@ class InstallerTests(unittest.TestCase):
         desired = installer.desired()
         installer.apply(desired, False)
         self.assertIn("User instructions", original.read_text())
+        guide = installer.codex / "cheapskate-workflow.md"
+        self.assertIn(guide.name, original.read_text())
+        self.assertEqual(guide.read_bytes(), (ROOT / "codex" / guide.name).read_bytes())
+        self.assertEqual((installer.active / "codex" / guide.name).read_bytes(),
+                         (ROOT / "codex" / guide.name).read_bytes())
         self.assertEqual(installer.apply(installer.desired(), False), 0)
         self.assertEqual(self.cli("check").returncode, 0)
         self.assertEqual(self.cli("audit").returncode, 0)
         installer.uninstall()
+        self.assertFalse(guide.exists())
         self.assertEqual(original.read_text(), "User instructions\n")
         if M.WINDOWS:
             self.assertEqual(M.windows_acl(original), original_acl)
         else:
             self.assertEqual(original.stat().st_mode & 0o777, 0o640)
         self.assertEqual(unrelated.read_text(), "keep")
+
+    def test_codex_guide_conflict_and_active_source_reapply(self):
+        installer = self.installer
+        guide = installer.codex / "cheapskate-workflow.md"
+        guide.parent.mkdir(parents=True, exist_ok=True)
+        guide.write_text("existing guide\n", encoding="utf-8")
+        with self.assertRaises(M.Conflict):
+            installer.desired()
+        guide.unlink()
+        installer.apply(installer.desired(), False)
+        installed_installer = M.Installer(self.home, source=installer.active)
+        self.assertEqual(installed_installer.apply(installed_installer.desired(), False), 0)
 
     def test_edit_blocks_all_mutations(self):
         installer = self.installer

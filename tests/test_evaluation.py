@@ -1,5 +1,6 @@
 """Tests for usage parsing, eligibility and process timeout without providers."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -207,6 +208,7 @@ class EvaluationTests(unittest.TestCase):
             after = root / "codex/AGENTS.md"
             after.parent.mkdir()
             after.write_text("candidate")
+            (root / "codex/cheapskate-workflow.md").write_text("detailed guide", encoding="utf-8")
             for directory in (root / "shared", root / "evals/baseline/shared"):
                 directory.mkdir(parents=True)
                 for name in ("conversation", "code"):
@@ -215,10 +217,16 @@ class EvaluationTests(unittest.TestCase):
             fake.mkdir()
             codex = fake / "codex"
             codex.write_text(f'#!{sys.executable}\n' +
-                'import sys,json,pathlib\n'
+                'import os,sys,json,pathlib\n'
                 'if "--version" in sys.argv: print("fake 1.0.0")\n'
                 'else:\n'
                 f' assert sys.argv[-1] == {prompt!r}\n'
+                ' home = pathlib.Path(os.environ["CODEX_HOME"])\n'
+                ' guide = home / "cheapskate-workflow.md"\n'
+                ' if (home / "AGENTS.md").read_text(encoding="utf-8") == "candidate":\n'
+                '  assert guide.read_text(encoding="utf-8") == "detailed guide"\n'
+                ' else:\n'
+                '  assert not guide.exists()\n'
                 ' pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text("answer")\n'
                 ' print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}))\n')
             claude = fake / "claude"
@@ -267,6 +275,11 @@ class EvaluationTests(unittest.TestCase):
                 result = subprocess.run(command, env=pair_env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((direct / "codex-before.md").read_text(encoding="utf-8"), "answer")
+            before_metrics = json.loads((direct / "codex-before-metrics.json").read_text(encoding="utf-8"))
+            after_metrics = json.loads((direct / "codex-after-metrics.json").read_text(encoding="utf-8"))
+            self.assertNotIn("codex_guide_sha256", before_metrics)
+            self.assertEqual(after_metrics["codex_guide_sha256"],
+                             hashlib.sha256(b"detailed guide").hexdigest())
             # A subsequent run without an answer cannot inherit a previous success.
             fixture = (fake / "node_modules/@openai/codex/fixture.py") if os.name == "nt" else codex
             fixture.write_text(fixture.read_text(encoding="utf-8").replace(
